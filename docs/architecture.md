@@ -55,7 +55,7 @@ struct ImageInfo {
     has_alpha: bool,
 }
 struct Frame { pixels: Arc<Pixels>, delay: Duration, warning: Option<Warning> }  // e.g. Incomplete
-struct Pixels { size: (u32, u32), rgba8: Vec<u8> }   // sRGB, straight alpha
+struct Pixels { size: (u32, u32), rgba8: Vec<u8> }   // sRGB, premultiplied alpha
 ```
 
 - **Pixels are 8-bit sRGB RGBA** in this version. 16-bit and HDR sources are converted down. HDR output would need a new `Pixels` variant, which is why the type is kept separate.
@@ -135,10 +135,10 @@ A damaged file yields a `Frame` with `warning: Incomplete` where the published c
 
 ## 8. Drawing
 - Upload once per frame of content. Zoom, pan, rotate, flip, gamma, brightness and contrast are shader inputs, so they never decode or upload again.
-- **Large images** are split into tiles of 2048 px, or the GPU's maximum texture size if smaller. Tiles share a one-pixel border to avoid seams. Only visible tiles are uploaded, a few per frame.
-- When zoomed out, use a reduced copy made by a worker. This avoids shimmer and tile uploads.
+- **Large images** use one texture when the GPU allows it. Larger ones are split into tiles of 4096 px that share a one-pixel border to avoid seams. Milestone 1 uploads all tiles at once; uploading only visible ones, a few per frame, comes with the loader.
+- When zoomed out, GPU mipmaps avoid shimmer. A reduced copy made by a worker can replace them if tile uploads prove slow.
 - Smooth filtering by default; nearest-neighbour when anti-aliasing is off.
-- Alpha is premultiplied in the shader, over a checkerboard or the background colour.
+- Alpha is premultiplied by the worker, because filtering straight alpha bleeds hidden colours. The shader adds the checkerboard or background colour.
 - Redraw only on input, a new result, or the next animation frame. Idle CPU use should be near zero.
 
 ## 9. Colour

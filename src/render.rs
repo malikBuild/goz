@@ -1,0 +1,189 @@
+//! Draws one image as textured quads.
+
+use crate::view::View;
+use glow::HasContext;
+use image::RgbaImage;
+
+const TILE: u32 = 4096;
+const BACKGROUND: f32 = 0.1;
+
+const VERTEX: &str = "
+uniform vec4 rect; // x, y, width, height in clip space
+uniform vec4 crop; // the same in texture space
+out vec2 uv;
+void main() {
+    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    uv = crop.xy + corner * crop.zw;
+    gl_Position = vec4(rect.xy + corner * rect.zw, 0.0, 1.0);
+}";
+
+const FRAGMENT: &str = "
+uniform sampler2D image;
+in vec2 uv;
+out vec4 color;
+void main() {
+    vec4 pixel = texture(image, uv);
+    vec2 cell = floor(gl_FragCoord.xy / 8.0);
+    float checker = mod(cell.x + cell.y, 2.0) < 0.5 ? 0.4 : 0.6;
+    color = vec4(pixel.rgb + checker * (1.0 - pixel.a), 1.0);
+}";
+
+struct Tile {
+    texture: glow::Texture,
+    /// Area of the image this tile draws: x, y, width, height.
+    area: [u32; 4],
+    /// The same area inside the texture, as fractions.
+    crop: [f32; 4],
+}
+
+pub struct Renderer {
+    gl: glow::Context,
+    program: glow::Program,
+    tiles: Vec<Tile>,
+}
+
+/// Splits a length into (start, length) pieces of at most `max`.
+fn pieces(len: u32, max: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..len)
+        .step_by(max as usize)
+        .map(move |start| (start, max.min(len - start)))
+}
+
+impl Renderer {
+    pub fn new(gl: glow::Context) -> Result<Self, String> {
+        let header = if gl.version().is_embedded {
+            "#version 300 es\nprecision highp float;"
+        } else {
+            "#version 330 core"
+        };
+        // SAFETY: the caller made this context current, and it stays so.
+        unsafe {
+            let program = gl.create_program()?;
+            for (kind, source) in [
+                (glow::VERTEX_SHADER, VERTEX),
+                (glow::FRAGMENT_SHADER, FRAGMENT),
+            ] {
+                let shader = gl.create_shader(kind)?;
+                gl.shader_source(shader, &format!("{header}{source}"));
+                gl.compile_shader(shader);
+                if !gl.get_shader_compile_status(shader) {
+                    return Err(gl.get_shader_info_log(shader));
+                }
+                gl.attach_shader(program, shader);
+            }
+            gl.link_program(program);
+            if !gl.get_program_link_status(program) {
+                return Err(gl.get_program_info_log(program));
+            }
+            gl.use_program(Some(program));
+            gl.bind_vertex_array(Some(gl.create_vertex_array()?));
+            gl.clear_color(BACKGROUND, BACKGROUND, BACKGROUND, 1.0);
+            Ok(Renderer {
+                gl,
+                program,
+                tiles: Vec::new(),
+            })
+        }
+    }
+
+    pub fn upload(&mut self, image: &RgbaImage) -> Result<(), String> {
+        let gl = &self.gl;
+        let (w, h) = image.dimensions();
+        // SAFETY: the context is current. Every upload reads the `t` rectangle,
+        // which lies inside `image`.
+        unsafe {
+            let max = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) as u32;
+            let (tile, border) = if w.max(h) <= max {
+                (max, 0)
+            } else {
+                (TILE.min(max) - 2, 1)
+            };
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, w as i32);
+            for (y, th) in pieces(h, tile) {
+                for (x, tw) in pieces(w, tile) {
+                    // The texture also holds a border from its neighbours,
+                    // which hides seams.
+                    let (tx, ty) = (x.saturating_sub(border), y.saturating_sub(border));
+                    let t = [
+                        tx,
+                        ty,
+                        (x + tw + border).min(w) - tx,
+                        (y + th + border).min(h) - ty,
+                    ];
+                    let [fw, fh] = [t[2] as f32, t[3] as f32];
+                    let texture = gl.create_texture()?;
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    for (name, value) in [
+                        (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR),
+                        (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+                    }
+                    gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, tx as i32);
+                    gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, ty as i32);
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        t[2] as i32,
+                        t[3] as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(image.as_raw())),
+                    );
+                    gl.generate_mipmap(glow::TEXTURE_2D);
+                    self.tiles.push(Tile {
+                        texture,
+                        area: [x, y, tw, th],
+                        crop: [
+                            (x - tx) as f32 / fw,
+                            (y - ty) as f32 / fh,
+                            tw as f32 / fw,
+                            th as f32 / fh,
+                        ],
+                    });
+                }
+            }
+            match gl.get_error() {
+                glow::NO_ERROR => Ok(()),
+                e => Err(format!("the GPU refused the image (OpenGL error {e:#x})")),
+            }
+        }
+    }
+
+    pub fn draw(&self, view: &View) {
+        let gl = &self.gl;
+        let [w, h] = view.win;
+        // Whole pixels keep a 100% image sharp.
+        let [px, py] = view.pos.map(f64::round);
+        // SAFETY: the context is current and owns every object used here.
+        unsafe {
+            let rect = gl.get_uniform_location(self.program, "rect");
+            let crop = gl.get_uniform_location(self.program, "crop");
+            gl.viewport(0, 0, w as i32, h as i32);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            for tile in &self.tiles {
+                let [x, y, tw, th] = tile.area.map(|v| f64::from(v) * view.zoom);
+                let (x, y) = (px + x, py + y);
+                // Very long, thin images would otherwise fall between pixels.
+                let (tw, th) = (tw.max(1.0), th.max(1.0));
+                if x >= w || y >= h || x + tw <= 0.0 || y + th <= 0.0 {
+                    continue;
+                }
+                gl.bind_texture(glow::TEXTURE_2D, Some(tile.texture));
+                gl.uniform_4_f32(
+                    rect.as_ref(),
+                    (x / w * 2.0 - 1.0) as f32,
+                    (1.0 - y / h * 2.0) as f32,
+                    (tw / w * 2.0) as f32,
+                    (-th / h * 2.0) as f32,
+                );
+                gl.uniform_4_f32_slice(crop.as_ref(), &tile.crop);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+        }
+    }
+}
