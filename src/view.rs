@@ -37,6 +37,15 @@ impl View {
         view
     }
 
+    /// Shows another image from its top-left corner, with the same fit or zoom.
+    pub fn set_image(&mut self, img: [f64; 2]) {
+        self.img = img;
+        let fit = self.fit;
+        self.zoom_to(self.fit_zoom(fit), [0.0; 2]);
+        self.fit = fit;
+        self.pan(f64::INFINITY, f64::INFINITY);
+    }
+
     fn fit_zoom(&self, fit: Fit) -> f64 {
         let [x, y] = [0, 1].map(|i| self.win[i] / self.img[i]);
         match fit {
@@ -189,6 +198,17 @@ mod tests {
         v.resize([800.0, 600.0]);
         assert_eq!(v.zoom, 2.0);
         near(v.pos, [-1200.0, -900.0]);
+    }
+
+    #[test]
+    fn another_image_keeps_the_fit_or_zoom() {
+        let mut v = View::new([800.0, 600.0], [1600.0, 1200.0]);
+        v.set_image([8000.0, 600.0]);
+        assert_eq!(v.zoom, 0.1);
+        v.zoom_to(1.0, v.center());
+        v.set_image([1000.0, 700.0]);
+        assert_eq!(v.zoom, 1.0);
+        near(v.pos, [0.0, 0.0]);
     }
 
     #[test]

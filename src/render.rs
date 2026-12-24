@@ -5,7 +5,9 @@ use glow::HasContext;
 use image::RgbaImage;
 
 const TILE: u32 = 4096;
-const BACKGROUND: f32 = 0.1;
+const BACKGROUND: [f32; 3] = [0.1; 3];
+/// Shown in place of a file that cannot be opened.
+const BROKEN: [f32; 3] = [0.25, 0.05, 0.05];
 
 const VERTEX: &str = "
 uniform vec4 rect; // x, y, width, height in clip space
@@ -77,7 +79,6 @@ impl Renderer {
             }
             gl.use_program(Some(program));
             gl.bind_vertex_array(Some(gl.create_vertex_array()?));
-            gl.clear_color(BACKGROUND, BACKGROUND, BACKGROUND, 1.0);
             Ok(Renderer {
                 gl,
                 program,
@@ -86,7 +87,16 @@ impl Renderer {
         }
     }
 
+    pub fn clear(&mut self) {
+        for tile in self.tiles.drain(..) {
+            // SAFETY: the context is current and owns the texture.
+            unsafe { self.gl.delete_texture(tile.texture) };
+        }
+    }
+
+    /// Replaces the image.
     pub fn upload(&mut self, image: &RgbaImage) -> Result<(), String> {
+        self.clear();
         let gl = &self.gl;
         let (w, h) = image.dimensions();
         // SAFETY: the context is current. Every upload reads the `t` rectangle,
@@ -154,8 +164,15 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&self, view: &View) {
+    pub fn draw(&self, view: Option<&View>, broken: bool) {
         let gl = &self.gl;
+        let [r, g, b] = if broken { BROKEN } else { BACKGROUND };
+        // SAFETY: the context is current.
+        unsafe {
+            gl.clear_color(r, g, b, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        let Some(view) = view else { return };
         let [w, h] = view.win;
         // Whole pixels keep a 100% image sharp.
         let [px, py] = view.pos.map(f64::round);
@@ -164,7 +181,6 @@ impl Renderer {
             let rect = gl.get_uniform_location(self.program, "rect");
             let crop = gl.get_uniform_location(self.program, "crop");
             gl.viewport(0, 0, w as i32, h as i32);
-            gl.clear(glow::COLOR_BUFFER_BIT);
             for tile in &self.tiles {
                 let [x, y, tw, th] = tile.area.map(|v| f64::from(v) * view.zoom);
                 let (x, y) = (px + x, py + y);

@@ -1,183 +1,239 @@
 mod decode;
+mod list;
+mod loader;
 mod render;
 mod view;
+mod window;
 
-use glutin::{
-    config::ConfigTemplateBuilder,
-    context::{
-        ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext,
-        PossiblyCurrentContext, Version,
-    },
-    display::{GetGlDisplay, GlDisplay},
-    surface::{GlSurface, Surface, SwapInterval, WindowSurface},
+use list::List;
+use loader::{Loaded, Loader, Outcome};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+    time::{Duration, Instant},
 };
-use glutin_winit::{DisplayBuilder, GlWindow};
-use image::RgbaImage;
-use render::Renderer;
-use std::{error::Error, num::NonZeroU32, path::PathBuf, process::ExitCode, thread};
 use view::{Fit, View};
+use window::Gfx;
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
     event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, NamedKey},
-    platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11},
-    raw_window_handle::HasWindowHandle,
-    window::{Fullscreen, Window, WindowId},
+    window::{Fullscreen, WindowId},
 };
 
-type Decoded = Result<RgbaImage, String>;
+/// How long the previous image stays before "loading" is shown.
+const PATIENCE: Duration = Duration::from_millis(150);
+/// A press that moves less than this is a click.
+const CLICK: f64 = 4.0;
 
-struct Gfx {
-    renderer: Renderer,
-    surface: Surface<WindowSurface>,
-    context: PossiblyCurrentContext,
-    window: Window,
+const USAGE: &str = "usage: goz [--siblings=no] FILE|DIRECTORY...";
+
+enum Event {
+    Listed(Vec<PathBuf>),
+    Loaded(Loaded),
+}
+
+/// What the window shows for the current file.
+enum Status {
+    /// Still the image before this one, or nothing yet; blank after `PATIENCE`.
+    Waiting(Instant),
+    Loading,
+    Ready {
+        incomplete: bool,
+    },
+    Broken(String),
+}
+
+struct Press {
+    /// Where the pointer was when the image last moved.
+    at: [f64; 2],
+    dragged: bool,
 }
 
 struct App {
-    path: PathBuf,
+    list: List,
+    loader: Loader,
+    /// Results with a lower id predate a reload.
+    oldest: u64,
+    status: Status,
+    /// The current file changed. It is loaded once per batch of events, so that
+    /// held keys do not queue up behind slow uploads.
+    moved: bool,
+    /// The list is complete.
+    listed: bool,
+    opened: bool,
     gfx: Option<Gfx>,
-    /// The image, if it arrives before the window exists.
-    pending: Option<Decoded>,
+    visible: bool,
     view: Option<View>,
     count: Option<u32>,
     ctrl: bool,
-    dragging: bool,
+    press: Option<Press>,
     pointer: [f64; 2],
     error: Option<String>,
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let Some(path) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: goz FILE");
+    let mut files = Vec::new();
+    let mut siblings = true;
+    let mut options = true;
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--") if options => options = false,
+            Some("--siblings") if options => siblings = true,
+            Some("--siblings=no") if options => siblings = false,
+            Some(s) if options && s.len() > 1 && s.starts_with('-') => {
+                eprintln!("goz: unknown option {s}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            _ => files.push(PathBuf::from(arg)),
+        }
+    }
+    if files.is_empty() {
+        eprintln!("{USAGE}");
         return ExitCode::from(1);
-    };
-    if args.next().is_some() {
-        eprintln!("goz: only one file is supported for now");
-        return ExitCode::from(2);
     }
-    let mut app = App {
-        path,
-        gfx: None,
-        pending: None,
-        view: None,
-        count: None,
-        ctrl: false,
-        dragging: false,
-        pointer: [0.0; 2],
-        error: None,
-    };
-    if let Err(e) = run(&mut app) {
-        app.error = Some(e.to_string());
-    }
-    match app.error {
-        Some(e) => {
+    match run(files, siblings) {
+        Ok(code) => code,
+        Err(e) => {
             eprintln!("goz: {e}");
             ExitCode::FAILURE
         }
-        None => ExitCode::SUCCESS,
     }
 }
 
-fn run(app: &mut App) -> Result<(), Box<dyn Error>> {
-    let event_loop = EventLoop::<Decoded>::with_user_event().build()?;
+fn run(files: Vec<PathBuf>, siblings: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    let path = app.path.clone();
+    let loader = Loader::new(move |loaded| proxy.send_event(Event::Loaded(loaded)).is_ok());
+
+    // The first file need not wait for the scan.
+    let first = files.first().filter(|f| !f.is_dir()).cloned();
+    let mut app = App {
+        list: List::new(first.into_iter().collect()),
+        loader,
+        oldest: 0,
+        status: Status::Waiting(Instant::now() + PATIENCE),
+        moved: false,
+        listed: false,
+        opened: false,
+        gfx: None,
+        visible: false,
+        view: None,
+        count: None,
+        ctrl: false,
+        press: None,
+        pointer: [0.0; 2],
+        error: None,
+    };
+    app.load();
+    let proxy = event_loop.create_proxy();
     // Sending fails only if the window has already closed.
-    thread::spawn(move || proxy.send_event(decode::decode(&path)));
-    Ok(event_loop.run_app(app)?)
-}
-
-fn size_of(window: &Window) -> [f64; 2] {
-    let size = window.inner_size();
-    [size.width, size.height].map(|v| f64::from(v.max(1)))
-}
-
-impl Gfx {
-    fn new(event_loop: &ActiveEventLoop) -> Result<Self, Box<dyn Error>> {
-        // Hidden until there is something to show.
-        let attributes = Window::default_attributes()
-            .with_title("göz")
-            .with_inner_size(LogicalSize::new(1024, 768))
-            .with_visible(false);
-        let attributes = WindowAttributesExtX11::with_name(attributes, "goz", "goz");
-        let attributes = WindowAttributesExtWayland::with_name(attributes, "goz", "goz");
-        let (window, config) = DisplayBuilder::new()
-            .with_window_attributes(Some(attributes))
-            .build(event_loop, ConfigTemplateBuilder::new(), |mut configs| {
-                configs.next().expect("no usable OpenGL configuration")
-            })?;
-        let window = window.ok_or("could not create a window")?;
-        let handle = window.window_handle()?.as_raw();
-        let display = config.display();
-        // SAFETY: the window outlives the context and surface: `Gfx` drops its
-        // fields in order, and `window` is last.
-        let (surface, context, gl) = unsafe {
-            let desktop = ContextAttributesBuilder::new()
-                .with_profile(GlProfile::Core)
-                .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
-                .build(Some(handle));
-            let embedded = ContextAttributesBuilder::new()
-                .with_context_api(ContextApi::Gles(Some(Version::new(3, 0))))
-                .build(Some(handle));
-            let context = display
-                .create_context(&config, &desktop)
-                .or_else(|_| display.create_context(&config, &embedded))
-                .map_err(|e| format!("OpenGL 3.3 or OpenGL ES 3.0 is required: {e}"))?;
-            let attributes = window.build_surface_attributes(Default::default())?;
-            let surface = display.create_window_surface(&config, &attributes)?;
-            let context = context.make_current(&surface)?;
-            let gl = glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s));
-            (surface, context, gl)
-        };
-        // Without vsync goz still works, so ignore a refusal.
-        let _ = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::MIN));
-        Ok(Gfx {
-            renderer: Renderer::new(gl)?,
-            surface,
-            context,
-            window,
-        })
+    thread::spawn(move || proxy.send_event(Event::Listed(list::scan(files, siblings))));
+    event_loop.run_app(&mut app)?;
+    match (app.error, app.status) {
+        (Some(e), _) => Err(e.into()),
+        // Already reported, but nothing could be opened.
+        (_, Status::Broken(_)) if !app.opened => Ok(ExitCode::FAILURE),
+        _ => Ok(ExitCode::SUCCESS),
     }
 }
 
 impl App {
-    fn show(&mut self, decoded: Decoded) -> Result<(), String> {
-        let Some(gfx) = &mut self.gfx else {
-            self.pending = Some(decoded);
-            return Ok(());
+    /// Shows the current file, now if it is in memory and otherwise when decoded.
+    fn load(&mut self) {
+        let Some(path) = self.list.current().map(Path::to_path_buf) else {
+            return;
         };
-        let image = decoded.map_err(|e| format!("{}: {e}", self.path.display()))?;
-        gfx.renderer.upload(&image)?;
-        let img = [image.width(), image.height()].map(f64::from);
-        self.view = Some(View::new(size_of(&gfx.window), img));
-        gfx.window.set_visible(true);
+        if let Some(outcome) = self.loader.get(&path) {
+            return self.show(outcome);
+        }
+        self.loader.want(Some(path), self.list.neighbours());
+        // Skipping quickly through files must not postpone "loading".
+        if !self.waiting() {
+            self.status = Status::Waiting(Instant::now() + PATIENCE);
+        }
         self.refresh();
-        Ok(())
     }
 
-    fn refresh(&self) {
-        if let (Some(gfx), Some(view)) = (&self.gfx, &self.view) {
-            let name = self.path.file_name().unwrap_or(self.path.as_os_str());
-            gfx.window.set_title(&format!(
-                "{} - {}x{} - {:.0}% - göz",
-                name.to_string_lossy(),
-                view.img[0],
-                view.img[1],
-                view.zoom * 100.0
-            ));
+    fn waiting(&self) -> bool {
+        matches!(self.status, Status::Waiting(_) | Status::Loading)
+    }
+
+    fn reveal(&mut self) {
+        if let (false, Some(gfx)) = (self.visible, &self.gfx) {
+            gfx.window.set_visible(true);
             gfx.window.request_redraw();
+            self.visible = true;
         }
     }
 
+    fn show(&mut self, outcome: Outcome) {
+        let Some(gfx) = &mut self.gfx else { return };
+        self.moved = false;
+        self.loader.want(None, self.list.neighbours());
+        let result = outcome.and_then(|picture| {
+            gfx.renderer.upload(&picture.image)?;
+            Ok(picture)
+        });
+        match result {
+            Ok(picture) => {
+                let img = [picture.image.width(), picture.image.height()].map(f64::from);
+                match &mut self.view {
+                    Some(view) => view.set_image(img),
+                    view => *view = Some(View::new(gfx.size(), img)),
+                }
+                let incomplete = picture.incomplete;
+                self.status = Status::Ready { incomplete };
+                self.opened = true;
+            }
+            Err(e) => {
+                gfx.renderer.clear();
+                let path = self.list.current().unwrap_or(Path::new(""));
+                eprintln!("goz: {}: {e}", path.display());
+                self.status = Status::Broken(e);
+            }
+        }
+        self.refresh();
+    }
+
+    /// Updates the title and asks for a redraw.
+    fn refresh(&self) {
+        let Some(gfx) = &self.gfx else { return };
+        gfx.window.request_redraw();
+        let state = match (&self.status, &self.view) {
+            // The title still belongs to the image on screen.
+            (Status::Waiting(_), _) => return,
+            (Status::Broken(e), _) => e.clone(),
+            (Status::Ready { incomplete }, Some(view)) => format!(
+                "{}x{} - {:.0}%{}",
+                view.img[0],
+                view.img[1],
+                view.zoom * 100.0,
+                if *incomplete { " - incomplete" } else { "" }
+            ),
+            _ => "loading".into(),
+        };
+        let Some(path) = self.list.current() else {
+            return;
+        };
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        gfx.window.set_title(&format!(
+            "{} - {state} - {}/{} - göz",
+            name.to_string_lossy(),
+            self.list.number(),
+            self.list.len()
+        ));
+    }
+
     fn draw(&self) -> Result<(), Box<dyn Error>> {
-        if let (Some(gfx), Some(view)) = (&self.gfx, &self.view) {
-            gfx.renderer.draw(view);
-            gfx.window.pre_present_notify();
-            gfx.surface.swap_buffers(&gfx.context)?;
+        // On Wayland, drawing is what makes the window appear.
+        if let (true, Some(gfx)) = (self.visible, &self.gfx) {
+            let broken = matches!(self.status, Status::Broken(_));
+            gfx.renderer.draw(self.view.as_ref(), broken);
+            gfx.present()?;
         }
         Ok(())
     }
@@ -191,24 +247,58 @@ impl App {
             self.count = Some(count.saturating_mul(10).saturating_add(digit));
             return;
         }
-        // Modifier presses are keys too, and must not use up the count.
-        if matches!(key, Key::Named(k) if !matches!(k, NamedKey::Escape
-            | NamedKey::ArrowLeft | NamedKey::ArrowDown | NamedKey::ArrowUp | NamedKey::ArrowRight))
-        {
-            return;
-        }
-        let count = self.count.take().map(f64::from);
         let key = match key {
             Key::Named(NamedKey::ArrowLeft) => "h",
             Key::Named(NamedKey::ArrowDown) => "j",
             Key::Named(NamedKey::ArrowUp) => "k",
             Key::Named(NamedKey::ArrowRight) => "l",
+            Key::Named(NamedKey::Space) => "n",
+            Key::Named(NamedKey::Backspace) => "p",
+            Key::Named(NamedKey::Escape) => "",
             Key::Character(c) => c.as_str(),
+            // Modifier presses are keys too, and must not use up the count.
             _ => return,
         };
-        if key == "q" && !self.ctrl {
-            return event_loop.exit();
+        let count = self.count.take();
+        if !self.ctrl && key == "q" {
+            event_loop.exit();
+        } else if !self.browse(key, count) {
+            self.move_view(key, count.map(f64::from));
+        } else if self.list.len() == 0 {
+            event_loop.exit();
         }
+    }
+
+    /// Handles keys that change the file. Returns false for other keys.
+    fn browse(&mut self, key: &str, count: Option<u32>) -> bool {
+        let steps = count.unwrap_or(1) as isize;
+        let number = |default| count.map_or(default, |n| (n as usize).saturating_sub(1));
+        let before = self.list.number();
+        match (self.ctrl, key) {
+            (false, "n") => self.list.step(steps),
+            (false, "p") => self.list.step(-steps),
+            (false, "]") => self.list.step(steps.saturating_mul(10)),
+            (false, "[") => self.list.step(steps.saturating_mul(-10)),
+            (false, "g") => self.list.go(0),
+            (false, "G") => self.list.go(number(usize::MAX)),
+            (true, "6") => self.list.go_previous(),
+            (false, "D") => {
+                self.list.remove();
+                self.moved = true;
+            }
+            (false, "r") => {
+                if let Some(path) = self.list.current() {
+                    self.oldest = self.loader.forget(path);
+                    self.moved = true;
+                }
+            }
+            _ => return false,
+        }
+        self.moved |= self.list.number() != before;
+        true
+    }
+
+    fn move_view(&mut self, key: &str, count: Option<f64>) {
         let (Some(gfx), Some(view)) = (&self.gfx, &mut self.view) else {
             return;
         };
@@ -250,30 +340,66 @@ impl App {
         }
         self.refresh();
     }
-}
 
-impl ApplicationHandler<Decoded> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gfx.is_some() {
-            return;
-        }
-        let result = Gfx::new(event_loop).and_then(|gfx| {
-            self.gfx = Some(gfx);
-            match self.pending.take() {
-                Some(decoded) => Ok(self.show(decoded)?),
-                None => Ok(()),
+    fn pointer_moved(&mut self, to: [f64; 2]) {
+        self.pointer = to;
+        let Some(press) = &mut self.press else { return };
+        let [dx, dy] = [0, 1].map(|i| to[i] - press.at[i]);
+        press.dragged |= dx.hypot(dy) >= CLICK;
+        if press.dragged {
+            press.at = to;
+            if let Some(view) = &mut self.view {
+                view.pan(dx, dy);
+                self.refresh();
             }
-        });
-        if let Err(e) = result {
-            self.error = Some(e.to_string());
-            event_loop.exit();
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, decoded: Decoded) {
-        if let Err(e) = self.show(decoded) {
-            self.error = Some(e);
-            event_loop.exit();
+    /// A click on the right third goes forward, on the left third back.
+    fn released(&mut self) {
+        let click = self.press.take().is_some_and(|p| !p.dragged) && !self.ctrl;
+        if let (true, Some(gfx)) = (click, &self.gfx) {
+            let x = self.pointer[0] / gfx.size()[0];
+            if x < 1.0 / 3.0 {
+                self.browse("p", None);
+            } else if x > 2.0 / 3.0 {
+                self.browse("n", None);
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<Event> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_none() {
+            match Gfx::new(event_loop) {
+                Ok(gfx) => self.gfx = Some(gfx),
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+        match event {
+            Event::Listed(files) if files.is_empty() => {
+                self.error = Some("no images found".into());
+            }
+            Event::Listed(files) => {
+                let started = self.list.current().is_some();
+                self.list.replace(files);
+                self.listed = true;
+                if !started {
+                    self.moved = true;
+                } else if !self.waiting() {
+                    self.loader.want(None, self.list.neighbours());
+                    self.refresh();
+                }
+            }
+            Event::Loaded(l) => {
+                if self.waiting() && l.id >= self.oldest && self.list.current() == Some(&l.path) {
+                    self.show(l.outcome);
+                }
+            }
         }
     }
 
@@ -283,14 +409,13 @@ impl ApplicationHandler<Decoded> for App {
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.draw() {
                     self.error = Some(e.to_string());
-                    event_loop.exit();
                 }
             }
             WindowEvent::Resized(_) => {
                 if let Some(gfx) = &self.gfx {
-                    gfx.window.resize_surface(&gfx.surface, &gfx.context);
+                    gfx.resized();
                     if let Some(view) = &mut self.view {
-                        view.resize(size_of(&gfx.window));
+                        view.resize(gfx.size());
                     }
                 }
                 self.refresh();
@@ -309,16 +434,16 @@ impl ApplicationHandler<Decoded> for App {
                 state,
                 button: MouseButton::Left,
                 ..
-            } => self.dragging = state.is_pressed(),
-            WindowEvent::CursorMoved { position, .. } => {
-                let [x, y] = std::mem::replace(&mut self.pointer, position.into());
-                if self.dragging
-                    && let Some(view) = &mut self.view
-                {
-                    view.pan(position.x - x, position.y - y);
-                    self.refresh();
+            } => match state {
+                ElementState::Pressed => {
+                    self.press = Some(Press {
+                        at: self.pointer,
+                        dragged: false,
+                    });
                 }
-            }
+                ElementState::Released => self.released(),
+            },
+            WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position.into()),
             WindowEvent::MouseWheel { delta, .. } => {
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
@@ -331,6 +456,32 @@ impl ApplicationHandler<Decoded> for App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if std::mem::take(&mut self.moved) {
+            self.load();
+        }
+        // A bad file is fatal only if there is no other to move on to.
+        let broken = matches!(self.status, Status::Broken(_));
+        let hopeless = broken && !self.opened && self.listed && self.list.len() == 1;
+        if self.error.is_some() || hopeless {
+            return event_loop.exit();
+        }
+        if let Status::Waiting(until) = self.status {
+            if until > Instant::now() {
+                return event_loop.set_control_flow(ControlFlow::WaitUntil(until));
+            }
+            self.status = Status::Loading;
+            if let Some(gfx) = &mut self.gfx {
+                gfx.renderer.clear();
+            }
+            self.refresh();
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+        if self.listed || !broken {
+            self.reveal();
         }
     }
 }

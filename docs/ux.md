@@ -177,6 +177,7 @@ The stock example key-handler needs only the clipboard edit, and only on Wayland
 | Over the memory limit | "Too large", with dimensions |
 | File changes on disk | The current file reloads by itself, keeping zoom and position if the size is unchanged. If deleted: "File is gone"; removed on `r` or list refresh |
 | Empty folder or no input | Message on stderr, no window, exit 1 |
+| The file named cannot be opened | The corrupt-file state above if its folder has other images; otherwise a message on stderr, exit 1 |
 | List emptied by `D` | Exit normally |
 | Bad thumbnail | Broken-image tile that can still be selected and marked |
 
