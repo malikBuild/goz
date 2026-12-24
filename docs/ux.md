@@ -1,0 +1,200 @@
+# göz: UX spec (viewer core + nsxiv workflow)
+
+Command, crate, app id: `goz`. Display name: göz, Turkish for "eye".
+Rule: an nsxiv user's keys, pipes and scripts work unless listed under **Differences**.
+Baseline: the nsxiv(1) man page, checked against nsxiv's source (commit a15c627).
+
+## 1. Modes
+
+**Image mode** (default)
+```
++--------------------------------------------------+
+|                                        :.........|
+|                                        : panel   |
+|                  image                 : space   |
+|                                        : (later) |
+|                                        :.........|
++--------------------------------------------------+
+| holiday/cat.jxl  1920x1080     > 3/12  85%  * 4/210 |
++--------------------------------------------------+
+```
+**Thumbnail mode** (`Return` toggles; keeps the selection)
+```
++--------------------------------------------------+
+|  +------+  +======+  +------+  +------+          |
+|  | img  |  | img  |  | img *|  |  ..  |          |
+|  +------+  +======+  +------+  +------+          |
+|             selected   marked    loading         |
++--------------------------------------------------+
+| cat.jxl                                * 1  2/210 |
++--------------------------------------------------+
+```
+- The right side is reserved for the later metadata/histogram panel. It is empty and takes no width until then. Fit modes use the area left over.
+
+## 2. Status bar
+- Left: file name and size, or the output of `image-info` / `thumb-info`.
+- Right: count being typed, slideshow delay, gamma/brightness/contrast if changed, frame `3/12` with play/pause, zoom, mark `*`, position `4/210`. When narrow, the left text shortens first.
+- Errors and notices replace the left text for 4 seconds.
+
+## 3. Default keys
+A number typed first is the *count* `n`. `Esc` clears it. Without a count, `n` is 1 unless stated.
+
+**Both modes**
+| Key | Action |
+|---|---|
+| `q` / `Q` | Quit / quit, and with `-o` print the current file if none are marked |
+| `Return` | Switch mode / open selection |
+| `f` / `b` | Fullscreen / status bar |
+| `Ctrl-x` *key* | Send *key* to the key-handler |
+| `g` / `G` | First / last, or image `n` |
+| `r` / `D` | Reload / remove from list (**never** deletes the file) |
+| `Ctrl-h j k l`, `Ctrl-arrows` | Scroll one screen |
+| `+` / `-` | Zoom in / out (in thumbnail mode, cell size, up to 1024 px) |
+| `m` / `M` | Toggle mark / apply to range since last mark |
+| `Ctrl-m` / `Ctrl-u` | Invert marks / clear marks |
+| `N` / `P` | `n` marked images forward / back |
+| `{` `}` `Ctrl-g` | Gamma down / up / reset |
+| `Ctrl-[` `Ctrl-]` | Brightness down / up |
+| `(` `)` | Contrast down / up |
+
+**Thumbnail mode:** `h j k l` or arrows move `n` cells; `R` reloads all thumbnails.
+
+**Image mode**
+| Key | Action |
+|---|---|
+| `n` `Space` / `p` `Backspace` | `n` images forward / back, starting at the top-left corner |
+| `]` / `[` | `n`x10 images forward / back |
+| `Ctrl-6` | Previously viewed image |
+| `Ctrl-n` / `Ctrl-p` | `n` frames forward / back |
+| `Ctrl-a` `Ctrl-Space` | Play / stop animation |
+| `h j k l`, arrows | Pan 1/5 window, or `n` pixels |
+| `H J K L` / `z` | Go to left, bottom, top, right edge / centre |
+| `=` | 100%, or `n`% |
+| `w` `W` `F` `e` `E` | Fit down / fit / fill / width / height |
+| `<` `>` `?` | Rotate left / right / 180° (view only) |
+| <code>&#124;</code> / `_` | Flip horizontally / vertically (view only) |
+| `a` / `A` | Anti-aliasing / checkerboard for transparency |
+| `s` | Slideshow on/off, or start with `n` seconds |
+
+**Added:** `F1` key help; `Esc` cancels count, prefix or help, and otherwise does nothing.
+
+**Reserved for editing tools** (unbound now; pressing one does nothing):
+`i` info, `I` histogram, `o` overview, `c` crop, `C` resize, `S` save as, `u` undo, `y` copy, `/` filter, `t` sort, `F2` rename, `Delete` trash, `Alt-0..5` rating.
+
+## 4. Mouse
+| Input | Image mode | Thumbnail mode |
+|---|---|---|
+| Left click | Right third next, left third previous, middle nothing | Select; double-click opens |
+| Left drag | Pan (**added**) | - |
+| Ctrl + left drag | Pan | - |
+| Middle hold | Pan by pointer position | - |
+| Right | Thumbnail mode | Toggle mark; drag marks several |
+| Wheel | Zoom, centred on the pointer | Scroll a row; with Ctrl, a page |
+
+Left click acts on release and only if the pointer moved under 4 px, so a drag never changes image.
+
+## 5. Animation
+- GIF, WebP, APNG and JXL share the same controls and use the file's own delays and loop count.
+- Stepping a frame pauses playback. Changing image and returning restarts at frame 1.
+- While paused, the bar shows the pause state, so a still frame isn't mistaken for a still image.
+- Slideshow waits for its delay only; it does not wait for an animation to finish. Bad files are skipped after that delay.
+
+## 6. Marks and pipes
+- Marks belong to the list, not to disk, and survive mode changes and reloads.
+- `-i` or the file name `-` reads **paths** from stdin, not image data. `-o` prints marked paths in list order at exit, exactly as they were given.
+- `-0` uses NUL for all three: `-i` input, `-o` output, and the list sent to key-handler.
+- Only paths go to stdout. All messages go to stderr.
+- Exit codes: 0 normal, 1 nothing could be opened, 2 bad usage.
+
+Typical filter: `find . -name '*.jxl' -print0 | goz -0iot | xargs -0 ...`
+
+## 7. Command line
+| Status | Flags |
+|---|---|
+| Kept | `-A -a -b -c -f -G -g -H -h -i -N -n -o -p -q -r -S -s -t -v -Z -z -0`, their long forms, `--bar`, `--no-bar`, `--anti-alias`, `--alpha-layer`, `--assume-files`, `--cache-allow`, `--cache-deny`, `--update-cache` |
+| X11 only | `-e/--embed`: on Wayland, exit 2 with a clear message |
+| Partial on Wayland | `-g`: size is used; position is ignored with a warning |
+| Added | `--config FILE`, `--no-animate`, `--siblings[=no]`. No nsxiv flag is dropped |
+
+`-p` also stops goz from writing caches. Scripts still run and may write their own files.
+
+**Which files are listed:** several files or stdin: exactly those. A directory: its images. One single file: the rest of its folder too, starting at that file. This last rule is off with `-i`, `-o`, or `--siblings=no`.
+
+## 8. Script compatibility
+Look-up order: `$XDG_CONFIG_HOME/goz/exec/`, then `$XDG_CONFIG_HOME/nsxiv/exec/`. Existing scripts are found without copying.
+
+| Script | Arguments | When |
+|---|---|---|
+| `key-handler` | `$1` key; paths on stdin | After `Ctrl-x` |
+| `image-info` | path, width, height, resolved path | Image loaded |
+| `thumb-info` | path, empty, empty, resolved path | Selection changes |
+| `win-title` | resolved path, number, total, width, height, zoom (last three empty in thumbnail mode) | Any of these change |
+
+- **Stdin to key-handler:** all marked files if in thumbnail mode with marks; otherwise the current file. Paths are as given, not resolved.
+- **Environment:** `NSXIV_USING_NULL` is `1` with `-0`, otherwise `0`. `GOZ_USING_NULL` has the same value.
+- **Key names:** `[C-][M-][S-]KEY` with X keysym names on X11 **and** Wayland: `comma`, `period`, `slash`, `Delete`. `S-k` becomes `K`; `S-Delete` stays. Shifted symbols send only the resulting name: `exclam`, not `S-1` or `S-exclam`. Plain `Escape` cancels and is never sent.
+- **While it runs:** browsing continues and the bar shows "running key-handler". A second call is refused with a message. Quitting goz leaves the script running.
+- **Afterwards:** changed files from that call are reloaded with their thumbnails, keeping zoom and position if the size is unchanged. Deleted files leave the list.
+- **Info scripts** never block. A newer image cancels an older script; only its last result is shown.
+- Missing or non-executable script: one notice. Failing script: exit code in the bar, stderr passed through.
+
+**Scripts that need edits**
+| Script uses | Change |
+|---|---|
+| `xclip`, `xsel` on Wayland | Use `wl-copy` |
+| `xdotool`, `wmctrl`, `xprop` on Wayland | No general replacement; use the compositor's own tool |
+| Calls to `nsxiv` | Replace with `goz` |
+| Window rules matching `Nsxiv` | Match `goz` (X11 class, Wayland app id). `-N` sets the instance name or app id |
+| `~/.cache/nsxiv` paths | Use `~/.cache/goz` |
+| `Nsxiv.*` X resources | Move to the config file below |
+
+The stock example key-handler needs only the clipboard edit, and only on Wayland.
+
+## 9. Configuration
+`$XDG_CONFIG_HOME/goz/config.toml`. Optional: every setting has a default. Command-line flags win.
+
+| Section | Settings |
+|---|---|
+| `[window]` | background, foreground, fullscreen, size |
+| `[bar]` | visible, font, font size, background, foreground |
+| `[mark]` | foreground |
+| `[view]` | fit mode, anti-alias, checkerboard, animate, siblings, slideshow delay |
+| `[thumbnails]` | size, cache allow/deny |
+| `[memory]` | image cache limit |
+| `[keys.image]`, `[keys.thumbnail]`, `[mouse]` | binding = action name, or "none" to unbind |
+
+- X resources and nsxiv's compile-time `config.h` are not read; this file replaces both. A bad value gives the line number on stderr and in the bar, and that setting falls back to its default. goz still starts.
+
+## 10. States
+| State | What the user sees |
+|---|---|
+| Loading under 150 ms | Previous image stays, no flicker |
+| Loading longer | Cached thumbnail scaled up if there is one, plus "loading" in the bar |
+| User moves on | Old load is dropped; keys always respond |
+| Corrupt or unsupported file | Centred file name and short reason; navigation still works; the file stays in the list |
+| Truncated still image | The decoded part where the format allows it, otherwise the corrupt-file state. The bar says "incomplete" when damage is detected; a JPEG damaged mid-file may go unmarked |
+| Broken animation frame | Never shown in part. Loop the good frames before it, with a notice; if there are none, the corrupt-file state |
+| Over the memory limit | "Too large", with dimensions |
+| File changes on disk | The current file reloads by itself, keeping zoom and position if the size is unchanged. If deleted: "File is gone"; removed on `r` or list refresh |
+| Empty folder or no input | Message on stderr, no window, exit 1 |
+| List emptied by `D` | Exit normally |
+| Bad thumbnail | Broken-image tile that can still be selected and marked |
+
+
+## 11. Accessibility
+- Everything works from the keyboard; every key can be rebound. No flashing effects.
+- Selection and marks differ by shape (thick border, `*`), not only by colour.
+- Default bar and text contrast is at least 4.5:1. Bar font and size are configurable and follow display scaling.
+- With `animate = false`, animations open paused.
+
+## 12. Differences from nsxiv
+| Difference | Reason |
+|---|---|
+| Animations play without `-a` | Expected by users; `--no-animate`, `-A 0` or config turns it off |
+| One file also loads its folder | Matches nomacs; can be turned off |
+| Plain left-drag pans | Common habit; click still navigates |
+| Wheel zoom follows the pointer | Easier to inspect detail |
+| Corrupt files stay in the list | nsxiv removes them, and exits with an error if none are left; staying shows what failed |
+| Browsing continues during key-handler | nsxiv freezes and discards input until the script ends |
+| Info scripts can be cancelled | Slow scripts can't delay browsing |
+| TOML replaces X resources | Must work on Wayland |

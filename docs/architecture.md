@@ -1,0 +1,198 @@
+# göz architecture
+Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts, slideshow). Binary and crate name: `goz`. Keys, screens, config and command line are covered in the UX design.
+
+**Status:** design only. Items marked *measured* come from a throwaway test on a 4-core cloud machine; all other numbers are targets or defaults to tune.
+
+## 1. Principles
+1. The UI thread never decodes, reads directories, or waits for a script.
+2. Every file becomes the same internal model, so all animated formats share one player.
+3. A broken file shows an error for that file. It does not close the viewer.
+4. Memory has a fixed budget, whatever the folder size.
+
+## 2. Dependencies
+| Need | Choice | Reason |
+|---|---|---|
+| Window | `winit 0.30.13` | Wayland and X11; the version egui requires |
+| UI | `egui 0.38.1`, `egui-winit 0.38.1` | Text, bar, grid and panels without a heavy toolkit |
+| Drawing | `egui_glow 0.38.1`, `glow 0.17`, `glutin 0.32.3`, `glutin-winit 0.5` | See below |
+| Common formats | `image 0.25.10` | GIF, WebP, PNG/APNG, JPEG, TIFF, BMP, ICO, QOI and others |
+| JPEG XL | `jxl 0.8.0` | Used directly: the `image` integration returns one frame only |
+| Colour | `moxcms 0.8` | Same line `image` uses; 0.9 would compile a second copy |
+| Resize | `fast_image_resize 6.2` | Thumbnails and coarse previews |
+| Exif | `kamadak-exif 0.6` | Orientation, and the thumbnail embedded in JPEGs |
+| File changes | `notify 9.0` | Reload on change |
+| Channels | `crossbeam-channel 0.5` | Worker queues |
+
+Version pins to respect: `egui_glow` needs `glow ^0.17` (0.18 exists and will not match), and egui needs Rust 1.95 or newer. These requirements were read from crates.io; a full build has not been tried.
+
+**glow, not wgpu.** We draw textured rectangles, which OpenGL handles with fewer dependencies. Startup should also be quicker, but that is an expectation to check in milestone 1.
+
+**egui-winit, not eframe.** We need control over the first frame, redraw timing, window class and texture uploads. The cost is a few hundred lines of window setup.
+
+## 3. Modules
+```
+main        start-up, exit code, stdout output
+app         state and actions; no drawing, no I/O
+list        file list, directory scan, marks, position history
+decode      format detection, Decoder trait, one file per backend
+model       ImageInfo, Frame, Pixels
+loader      worker pool, priorities, cancellation, cache
+player      animation clock and frame queue
+render      GL textures, tiles, shader (zoom, rotate, gamma, brightness, contrast)
+ui          bar, thumbnail grid, messages
+thumbs      thumbnail generation and disk cache
+script      key-handler, info and title scripts
+```
+
+Dependencies point one way: `ui`/`render` → `app` → `loader` → `decode` → `model`. `app` takes actions and returns effects, so it can be tested without a window.
+
+## 4. Image model
+```rust
+struct ImageInfo {
+    size: (u32, u32),          // after orientation
+    format: Format,
+    animation: Option<Loops>,  // Infinite or Times(n); None = still
+    has_alpha: bool,
+}
+struct Frame { pixels: Arc<Pixels>, delay: Duration, warning: Option<Warning> }  // e.g. Incomplete
+struct Pixels { size: (u32, u32), rgba8: Vec<u8> }   // sRGB, straight alpha
+```
+
+- **Pixels are 8-bit sRGB RGBA** in this version. 16-bit and HDR sources are converted down. HDR output would need a new `Pixels` variant, which is why the type is kept separate.
+- **Frames are whole canvases.** Backends handle partial frames and disposal.
+- **Orientation is applied once, in the backend.** `jxl` already applies it by default, so Exif orientation must not be applied to JXL again.
+- **Delays:** keep the file's value, except that delays of 10 ms or less become 100 ms, following common browser behaviour.
+
+### Animation
+Animations are streamed. A worker keeps a small queue of decoded frames ahead of the player.
+
+- If all frames fit in 128 MB, keep them, so looping costs nothing. Otherwise hold only the queue, and restart the decoder at each loop.
+- Stepping backward in a streamed animation decodes again from the start. `jxl` can seek to a frame, so JXL can improve on this later.
+- If decoding falls behind, show frames late. Do not skip them.
+
+## 5. Decoding
+```rust
+trait Decoder: Send {
+    fn info(&self) -> &ImageInfo;
+    fn next_frame(&mut self, cancel: &Cancel) -> Result<Option<Frame>, DecodeError>;
+}
+fn open(source: Source, limits: Limits) -> Result<Box<dyn Decoder>, DecodeError>;
+```
+
+**Routing.** Read the first bytes and match the signature. The extension is only a fallback for formats with no reliable signature, such as TGA. A JXL file named `.png` therefore opens. SVG, AVIF, HEIC and RAW arrive later as new backends, with no change to the trait.
+
+| Content | Backend |
+|---|---|
+| JXL codestream or container | `jxl` |
+| GIF, WebP, APNG | `image` animation decoders |
+| Everything else in scope | `image` still decoders |
+
+**JPEG XL.** `jxl 0.8.0` offers frame durations, seeking and a hook for our own threads. Its **crop and reduced-size decoding exist only on the unreleased `main` branch**. Until a release has them, JXL thumbnails need a full decode. We will not depend on a git revision.
+
+*Measured* with `jxl 0.8.0` on 4 cores, 4 runs each; threaded pixels were identical to single-threaded. A 23.7 MP photo took 1,462–1,743 ms on one thread and **418–456 ms on four**; a 28 MP file 550–941 and 189–282 ms; a 3.4 MP file 81–88 and 35–43 ms. A synthetic 4K lossless WebP took 43 ms and came back pixel-identical.
+
+`flush_pixels` can also draw a progressive preview (tried on one file). It was not shown to help fast local files, so it is an option for slow storage, not part of this version.
+
+### Truncated files
+A damaged file yields a `Frame` with `warning: Incomplete` where the published crate gives usable pixels, and an error otherwise. Read from the crate sources; not yet tested on real truncated files.
+
+| Backend | Partial still image? |
+|---|---|
+| `jxl` | Yes if cut short: on `NeedMoreInput` at end of file, call `flush_pixels`. If it draws nothing, or the data is corrupt, show an error |
+| JPEG | Yes, but `image` returns success with no signal. We mark it incomplete when the end marker is missing, so damage mid-file goes unmarked |
+| PNG, uncompressed BMP | Yes: rows are written to our buffer before the error. The API does not promise this, so a test must guard it; 16-bit PNG rows also need our own byte swap |
+| GIF (first frame) | Only when the frame spans the canvas width, through the still decoder |
+| WebP | No: error. Lossless pixels are unfinished until the last step, and lossy ones are returned only when complete |
+| Other formats | Not checked: error |
+
+**Animations** (GIF, WebP, APNG, JXL): a broken frame is dropped, not shown in part. If at least one good frame came first, `next_frame` errors, and the player loops the good frames with a notice.
+
+## 6. Safety against bad files
+`jxl 0.8.0` decoded 72 of its 82 sample files, and two of the 10 failures were **panics** (`squeeze_1px_tiles_tall`, `squeeze_1px_tiles_wide`). Eight of the 10, including both panics, decode with the same code on unreleased `main`. One is invalid by design. The last, `large_header`, needs `max_profile_level = Main10`. We set that, because valid files use it and `sample_limit`, which counts every channel, still bounds memory. Upgrade when a release contains the fixes; the guards below stay either way.
+
+- Each decode call runs inside `catch_unwind`. A panic becomes `DecodeError::Crashed` and that decoder is dropped. Release builds must therefore keep `panic = "unwind"`.
+- Check dimensions before allocating. Defaults: 65,535 px per side and 1 GB decoded per frame.
+- Pass limits to the backend too: `set_limits` in `image`, `sample_limit` in `jxl`. The WebP decoder in `image` does not override `set_limits`, so our own check matters there.
+- `catch_unwind` does not stop out-of-memory aborts or stack overflows. A separate decoding process would, and is left as a possible later change.
+
+## 7. Loading
+**Workers:** `max(2, cores - 1)` threads share one priority queue: the current image, visible thumbnails, neighbours (next first, following the direction of travel), then other thumbnails. One worker is reserved for priority 1, so thumbnails can never block opening an image.
+
+**Sharing the CPU.** `jxl` decodes on one thread unless we pass a parallel runner. A shared budget of one permit per core prevents oversubscription:
+- Background jobs (preloads, thumbnails) hold one permit each and decode on one thread. Together they use at most cores - 1.
+- The current image's runner takes every free permit, and asks again at each parallel step, so it speeds up as background jobs finish.
+- No new background job starts while the current image is decoding. Its helper threads are reused, not created per step.
+
+**Cancellation.** Every request carries a generation number and a cancel flag. Moving on raises the flag, and backends check it between frames and `process` steps. A single still decode often cannot be interrupted, so its result is discarded for display but may still enter the cache.
+
+**Stale results.** The UI shows a result only if its path and generation match the current request.
+
+**Fast navigation.** While a key is held, decode only the image landed on. Until it is ready, show its cached thumbnail scaled up. The bar shows a loading mark after 150 ms.
+
+**Memory.** A least-recently-used cache holds decoded images, 512 MB by default. A 24-megapixel image takes about 95 MB. The current image is never evicted, and preloading stops when the budget would be exceeded.
+
+**File changes.** `notify` watches the current file's directory, because editors often save by replacing the file. Events are grouped for 100 ms, then the image reloads with zoom and position kept.
+
+## 8. Drawing
+- Upload once per frame of content. Zoom, pan, rotate, flip, gamma, brightness and contrast are shader inputs, so they never decode or upload again.
+- **Large images** are split into tiles of 2048 px, or the GPU's maximum texture size if smaller. Tiles share a one-pixel border to avoid seams. Only visible tiles are uploaded, a few per frame.
+- When zoomed out, use a reduced copy made by a worker. This avoids shimmer and tile uploads.
+- Smooth filtering by default; nearest-neighbour when anti-aliasing is off.
+- Alpha is premultiplied in the shader, over a checkerboard or the background colour.
+- Redraw only on input, a new result, or the next animation frame. Idle CPU use should be near zero.
+
+## 9. Colour
+Workers convert from the embedded ICC profile to sRGB with `moxcms`. Files without a profile are treated as sRGB. A broken profile gives a warning and falls back to sRGB. Display profiles and HDR output are out of scope for this version, so colours on wide-gamut screens may look oversaturated.
+
+## 10. Thumbnails
+- Location: `$XDG_CACHE_HOME/goz/`. Entries are named by a hash of the absolute path.
+- Each entry stores source path, size and modification time. A mismatch means regenerate.
+- Store as lossless WebP on the longest side at 256, 512 or 1024 px, written to a temporary file and then renamed. Use the smallest size that covers the cell in physical pixels. Larger ones are made only for visible cells when needed; until ready, the smaller one is scaled up. Cells stop at 1024 px, and images are never enlarged for storage.
+- JPEG: use the Exif thumbnail first if it is large enough and matches the aspect ratio.
+- Private mode reads and writes nothing on disk. Directory allow and deny lists match nsxiv.
+- The shared freedesktop thumbnail cache is not used, because nsxiv's rules differ from it.
+
+## 11. Scripts
+nsxiv stops responding until `key-handler` exits. göz does not.
+
+- The script runs as a child process, with paths written to stdin from a helper thread.
+- Meanwhile the window redraws and allows viewing. A second script call is refused with a message.
+- On exit, modification times are compared and changed files reload. Deleted files leave the list.
+- The argument format, stdin format and `NSXIV_USING_NULL` variable match nsxiv, so existing scripts run unchanged. Scripts that call X11 tools such as `xclip` still need X11 or XWayland.
+- Info and title scripts run in the background, limited to one at a time each. Only the newest result is shown, and one that takes over 2 s is stopped.
+- Paths are passed as raw bytes and never through a shell.
+
+## 12. Testing
+| Kind | Covers |
+|---|---|
+| Unit | `app` actions, list and marks, zoom arithmetic, animation clock |
+| Decode samples | Frame count, delays, loops, orientation, ICC, and pixel hashes per format |
+| Bad files | Truncated (each row of the section 5 table), oversized, wrong extension, and the two `jxl` panic files |
+| Concurrency | Late results never replace the current image; cache stays under budget |
+| Scripts | nsxiv's example handler format, names with spaces and newlines, slow script |
+| Smoke | Open, navigate and quit under virtual X11 and Wayland displays |
+
+**Targets** on a 4-core machine with files already in the disk cache:
+
+| Measure | Target |
+|---|---|
+| Start to first pixels, 12 MP JPEG | under 250 ms |
+| Next image, preloaded | under 16 ms to visible |
+| Pan and zoom, 24 MP | 60 frames per second |
+| 24 MP JXL as current image, 4 threads | under 500 ms (measured: 418–456 ms) |
+| 1,000 cached thumbnails | grid usable in under 300 ms |
+| Idle CPU | below 1% |
+| Memory, default budget | under 900 MB |
+
+## 13. Risks
+| Risk | Response |
+|---|---|
+| `jxl` is young: 0.8.0 fails on 8 sample files that `main` decodes | One backend file, pinned version, panic guard; upgrade when released |
+| JXL thumbnails are slow for large photos | Low priority, disk cache; adopt reduced-size decoding once released |
+| A decoder aborts the process | Limits first; separate process if it happens in practice |
+| Missing or poor OpenGL drivers | Clear start-up error; test with Mesa software rendering |
+| `winit` marks drag and drop as incomplete on Linux | Do not rely on it in this version |
+| Window setup without eframe costs more time | Prove it first, in milestone 1 |
+
+## 14. Milestones
+**1.** Window, one still image, zoom and pan. Check start-up time and the glow choice here. **2.** Loader, preloading, cache and every still format. **3.** GIF, WebP, APNG and JXL animation. **4.** File list, marks, pipes and slideshow. **5.** Thumbnail grid and cache. **6.** Scripts, reload on change, bad-file tests.
