@@ -104,6 +104,7 @@ fn set(o: &mut Options, section: &str, key: &str, value: &str) -> Option<()> {
         ("view", "checkerboard") => o.checkerboard = switch()?,
         ("view", "animate") => o.animate = switch()?,
         ("view", "siblings") => o.siblings = switch()?,
+        ("view", "recursive") => o.recursive = switch()?,
         ("view", "slideshow-delay") => o.delay = seconds(value)?,
         ("thumbnails", "size") => o.level = grid::level(value.parse().ok()?)?,
         ("thumbnails", "cache-allow" | "cache-deny") => {
@@ -153,6 +154,7 @@ mod tests {
             checkerboard = false
             animate = false
             siblings = false
+            recursive = true
             slideshow-delay = 2.5
             [thumbnails]
             size = 256
@@ -172,7 +174,7 @@ mod tests {
         assert_eq!(o.font.as_deref(), Some("A Font, #1"));
         assert_eq!((o.fit, o.delay), (Fit::Width, Duration::from_millis(2500)));
         assert_eq!(o.geometry.size, [Some(800), Some(600)]);
-        assert!(o.fullscreen && o.cache_deny);
+        assert!(o.fullscreen && o.cache_deny && o.recursive);
         assert!(!(o.bar || o.anti_alias || o.checkerboard || o.animate || o.siblings));
         assert_eq!(o.keys.find("keys.image", "C-["), Some("next"));
         assert_eq!(o.keys.find("keys.thumbnail", "x"), Some("remove"));

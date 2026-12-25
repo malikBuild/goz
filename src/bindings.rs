@@ -57,6 +57,7 @@ const ACTIONS: &[(Action, &str, &str, &str)] = &[
     ("reload", "", "r", "Reload"),
     ("reload-all", THUMBS, "R", "Reload all"),
     ("remove", "", "D", "Take off the list"),
+    ("recursive", "", "C-r", "With or without subfolders"),
     ("play", IMAGE, "C-a C-space", "Play or stop"),
     ("next-frame", IMAGE, "C-n", "Next frame"),
     ("previous-frame", IMAGE, "C-p", "Previous frame"),

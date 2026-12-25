@@ -31,7 +31,10 @@ use std::{
     io::{Write, stdin, stdout},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -49,9 +52,10 @@ const PATIENCE: Duration = Duration::from_millis(150);
 const RECHECK: Duration = Duration::from_millis(250);
 
 pub enum Event {
-    Found(Found),
-    /// The list is complete.
-    Listed,
+    /// The flag tells that another scan has taken over.
+    Found(Found, Arc<AtomicBool>),
+    /// The list is complete. The flag is the same.
+    Listed(Arc<AtomicBool>),
     Font(Option<FontVec>),
     Loaded(Loaded),
     /// An animation has more frames ready.
@@ -87,7 +91,11 @@ pub struct App {
     pub moved: bool,
     /// The list is complete.
     pub listed: bool,
-    opened: bool,
+    /// Ends the scan under way.
+    stop: Arc<AtomicBool>,
+    /// The user asked for that scan.
+    asked: bool,
+    pub opened: bool,
     pub gfx: Option<Gfx>,
     visible: bool,
     pub view: Option<View>,
@@ -137,7 +145,7 @@ pub struct App {
 /// Makes the thumbnails of all files, without a window.
 fn update_cache(o: &Options, thumbs: &Thumbs) -> Result<ExitCode, Box<dyn Error>> {
     let files = RefCell::new(Vec::new());
-    scan(o, stdin(), &|found| match found {
+    scan(o, stdin(), &AtomicBool::new(false), &|found| match found {
         Found::All(mut more) | Found::More(mut more) => files.borrow_mut().append(&mut more),
         Found::Warning(warning) => report(o, &warning),
     });
@@ -212,6 +220,8 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         status: Status::Loading,
         moved: true,
         listed: false,
+        stop: Arc::default(),
+        asked: false,
         opened: false,
         gfx: None,
         visible: false,
@@ -260,14 +270,12 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         app.status = Status::Waiting(Instant::now() + PATIENCE);
         app.load();
     }
-    let proxy = event_loop.create_proxy();
-    thread::spawn(move || {
-        // Sending fails only if the window has already closed.
-        let send = |event| drop(proxy.send_event(event));
-        scan(&options, stdin(), &|found| send(Event::Found(found)));
-        send(Event::Listed);
-    });
+    app.scan();
+    // Files that were named are listed as they are.
+    let alone = options.siblings && options.files.len() == 1;
+    app.options.recursive &= !options.stdin && (alone || app.only_folders());
     event_loop.run_app(&mut app)?;
+    app.stop.store(true, Relaxed);
     // The window must not stay, frozen, for as long as the rest takes. X11
     // closes it at the very end only, so hide it.
     if let Some(gfx) = app.gfx.take() {
@@ -492,6 +500,44 @@ impl App {
         self.refresh();
     }
 
+    /// Looks for files in the background, in place of a scan under way.
+    fn scan(&mut self) {
+        self.stop.store(true, Relaxed);
+        self.stop = Arc::default();
+        self.listed = false;
+        let (o, stop, proxy) = (self.options.clone(), self.stop.clone(), self.proxy.clone());
+        thread::spawn(move || {
+            // Sending fails only if the window has already closed.
+            let send = |event| drop(proxy.send_event(event));
+            scan(&o, stdin(), &stop, &|found| {
+                send(Event::Found(found, stop.clone()));
+            });
+            send(Event::Listed(stop));
+        });
+    }
+
+    fn only_folders(&self) -> bool {
+        let o = &self.options;
+        o.files.iter().all(|path| is_dir(path, o))
+    }
+
+    /// Takes in the subfolders, or goes back to the folder of the current file.
+    pub fn toggle_recursive(&mut self) {
+        let folders = self.only_folders();
+        let o = &mut self.options;
+        if o.stdin || o.files.len() > 1 && !folders {
+            return self.warn("subfolders need one file or only folders".into());
+        }
+        o.recursive ^= true;
+        if let Some(path) = self.list.current()
+            && !(o.recursive && folders)
+        {
+            (o.files, o.siblings) = (vec![path.into()], true);
+        }
+        self.asked = true;
+        self.scan();
+    }
+
     /// The list has grown. Before that it had a file to show, or not.
     fn found(&mut self, started: bool) {
         if let Some(start) = self.options.start {
@@ -561,16 +607,18 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
         let started = self.list.current().is_some();
         match event {
-            Event::Found(Found::Warning(warning)) => self.warn(warning),
-            Event::Found(Found::All(files)) => {
-                self.list.replace(files);
-                self.found(started);
-            }
-            Event::Found(Found::More(files)) => {
+            Event::Found(_, stop) | Event::Listed(stop) if stop.load(Relaxed) => {}
+            Event::Found(Found::Warning(warning), _) => self.warn(warning),
+            Event::Found(Found::All(files), _) => {
+                self.list.restart();
                 self.list.append(files);
                 self.found(started);
             }
-            Event::Listed => {
+            Event::Found(Found::More(files), _) => {
+                self.list.append(files);
+                self.found(started);
+            }
+            Event::Listed(_) => {
                 self.listed = true;
                 if self.list.len() == 0 && !self.opened {
                     self.error = Some("no images found".into());
@@ -578,6 +626,16 @@ impl ApplicationHandler<Event> for App {
                 // There is no such number, so begin with the first.
                 if self.options.start.take().is_some() {
                     self.found(false);
+                }
+                if std::mem::take(&mut self.asked) {
+                    match self.list.strays() {
+                        0 if !self.options.recursive || self.list.spread() => {}
+                        0 => self.warn("no images in subfolders".into()),
+                        n => self.warn(format!("marked files kept from elsewhere: {n}")),
+                    }
+                }
+                if self.opened {
+                    self.refresh();
                 }
             }
             Event::Font(font) => {

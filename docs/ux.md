@@ -34,7 +34,7 @@ Baseline: the nsxiv(1) man page, checked against nsxiv's source (commit a15c627)
 
 ## 2. Status bar
 - Left: path as given and size in pixels, or the output of `image-info` / `thumb-info`. The window title holds the file name only.
-- Right: count being typed, slideshow delay, gamma/brightness/contrast if changed, frame `3/12` with play/pause, zoom, mark `*`, position `4/210`. When narrow, the left text shortens first, from its start.
+- Right: count being typed, `recursive` if subfolders are included, `scanning` while files are being looked for, slideshow delay, gamma/brightness/contrast if changed, frame `3/12` with play/pause, zoom, mark `*`, position `4/210`. When narrow, the left text shortens first, from its start.
 - Notices replace the left text for 4 seconds. A file that cannot be shown has its error in the middle of the window for as long as it is current.
 
 ## 3. Default keys
@@ -49,6 +49,7 @@ A number typed first is the *count* `n`. `Esc` clears it. Without a count, `n` i
 | `Ctrl-x` *key* | Send *key* to the key-handler |
 | `g` / `G` | First / last, or image `n` |
 | `r` / `D` | Reload / remove from list (**never** deletes the file) |
+| `Ctrl-r` | **Added:** subfolders on / off, see section 7 |
 | `Ctrl-h j k l`, `Ctrl-arrows` | Scroll one screen (in thumbnail mode only up and down) |
 | `+` / `-` | Zoom in / out (in thumbnail mode, cell size, up to 1024 px) |
 | `m` / `M` | Toggle mark / apply to range since last mark |
@@ -119,13 +120,21 @@ Typical filter: `find . -name '*.jxl' -print0 | goz -0iot | xargs -0 ...`
 | Kept | `-A -a -b -c -f -G -g -H -h -i -N -n -o -p -q -r -S -s -t -v -Z -z -0`, their long forms, `--bar`, `--no-bar`, `--anti-alias`, `--alpha-layer`, `--assume-files`, `--cache-allow`, `--cache-deny`, `--update-cache` |
 | X11 only | `-e/--embed`: uses XWayland if there is one, otherwise exit 2 with a message |
 | Partial on Wayland | `-g`: size is used; position is ignored with a warning |
-| Added | `--config FILE`, `--no-animate`, `--siblings[=no]`, `--set-default`, `--unset-default`. No nsxiv flag is dropped |
+| Added | `--config FILE`, `--no-animate`, `--siblings[=no]`, `--recursive=no`, `--set-default`, `--unset-default`. No nsxiv flag is dropped |
 
 `-p` also stops goz from reading and writing caches. Scripts still run and may write their own files. `--cache-allow` and `--cache-deny` with a folder that does not exist: exit 1, as in nsxiv. `-c` also works with `-p`.
 
 `--set-default` writes `$XDG_DATA_HOME/applications/goz.desktop` and puts goz first in `$XDG_CONFIG_HOME/mimeapps.list` for the types it can open; apps named there stay after it. `--unset-default` takes goz out again, which brings those back, and deletes `goz.desktop` if goz wrote it. The list is then as it was, unless goz was in it before. Both work without a display and must be the only argument, otherwise exit 2; exit 1, with nothing changed, if a file cannot be changed or the path of the program has `=` or `%`, which a desktop entry cannot start.
 
 **Which files are listed:** several files or stdin: exactly those. A directory: its images. One single file: the rest of its folder too, starting at that file. This last rule is off with `-i`, `-o`, `-n`, or `--siblings=no`; `--siblings` turns it on again. Paths from stdin appear as they arrive, before files named on the command line.
+
+**Recursive mode:** `Ctrl-r`, `-r`, or `recursive = true` in the settings, which `--recursive=no` overrides. goz does not write its settings, so `Ctrl-r` lasts until it quits.
+- **On:** all subfolders of the folders given or, after one file or after switching off, of the current image's folder. A folder's own images come first, then its subfolders in natural order, each the same way. Files appear while the scan goes on.
+- **Off:** only the folder of the current image, so you can step into a subfolder and stay there. This also ends a scan.
+- **Kept both ways:** the image with its zoom, the selection, and marks. Files taken off with `D` stay off. `Ctrl-6` starts anew.
+- **Marked files never leave the list.** Those from elsewhere move to its end, with a notice, so `-o` prints no file that is not listed, and loses none. `Ctrl-u` before `Ctrl-r` lets them go.
+- With several named files or stdin, `Ctrl-r` only gives a notice, and `-r` applies to folders named among them.
+- Links to folders are not followed, as they can form loops. Folders that cannot be read are skipped, and hidden ones too without `-H`. There is no limit: 200,000 files take about 30 MB, depending on the length of their paths.
 
 ## 8. Script compatibility
 Look-up order: `$XDG_CONFIG_HOME/goz/exec/`, then `$XDG_CONFIG_HOME/nsxiv/exec/`. Existing scripts are found without copying.
@@ -167,14 +176,14 @@ The stock example key-handler needs only the clipboard edit, and only on Wayland
 | `[window]` | background, foreground, fullscreen, size |
 | `[bar]` | visible, font, font-size, background, foreground |
 | `[mark]` | foreground |
-| `[view]` | fit (down, whole, fill, width, height), anti-alias, checkerboard, animate, siblings, slideshow-delay (seconds) |
+| `[view]` | fit (down, whole, fill, width, height), anti-alias, checkerboard, animate, siblings, recursive, slideshow-delay (seconds) |
 | `[thumbnails]` | size, cache-allow, cache-deny |
 | `[keys.image]`, `[keys.thumbnail]`, `[mouse]` | binding = action name, or "none" to unbind |
 
 - Colours are `"#rrggbb"`, sizes `"800x600"`; thumbnails take the next larger of their cell sizes. `font` is a family name; characters it lacks come from other fonts. `[window] foreground` is the frame around the selection. The panels use the colours and font of the bar.
 - **Keys** are the character itself (`"+"`, `K`) or an X keysym name (`Return`, `F5`, `KP_Add`), after `C-`, `M-` (Alt) and `S-` in this order, as in `"C-["`. A name that is not only letters, digits, `-` and `_` needs quotes. Digits are always the count, and `Escape` first closes panels.
 - **Mouse:** `left`, `middle`, `right`, `back`, `forward`, `wheel-up`, `wheel-down`, with the same prefixes. Only what differs from section 4 needs a line. A button set here acts when pressed, and `left` then no longer drags.
-- **Actions in both modes:** `first`, `last`, `switch-mode`, `left`, `down`, `up`, `right`, `screen-down`, `screen-up`, `zoom-in`, `zoom-out`, `mark`, `mark-range`, `invert-marks`, `clear-marks`, `next-marked`, `previous-marked`, `reload`, `remove`, `gamma-down`, `gamma-up`, `gamma-reset`, `brightness-down`, `brightness-up`, `contrast-down`, `contrast-up`, `fullscreen`, `bar`, `key-handler`, `help`, `quit`, `pick-and-quit`.
+- **Actions in both modes:** `first`, `last`, `switch-mode`, `left`, `down`, `up`, `right`, `screen-down`, `screen-up`, `zoom-in`, `zoom-out`, `mark`, `mark-range`, `invert-marks`, `clear-marks`, `next-marked`, `previous-marked`, `reload`, `remove`, `recursive`, `gamma-down`, `gamma-up`, `gamma-reset`, `brightness-down`, `brightness-up`, `contrast-down`, `contrast-up`, `fullscreen`, `bar`, `key-handler`, `help`, `quit`, `pick-and-quit`.
 - **Only for images:** `next`, `previous`, `next-10`, `previous-10`, `last-viewed`, `screen-left`, `screen-right`, `edge-left`, `edge-down`, `edge-up`, `edge-right`, `center`, `zoom-100`, `fit-down`, `fit-whole`, `fit-fill`, `fit-width`, `fit-height`, `turn-left`, `turn-right`, `turn-around`, `mirror`, `flip`, `play`, `next-frame`, `previous-frame`, `slideshow`, `anti-alias`, `checkerboard`, `info`. **Only for thumbnails:** `reload-all`.
 - Of TOML, tables, strings in `"` without backslashes, numbers and `true` or `false` are read. Anything else counts as a bad value.
 - X resources and nsxiv's compile-time `config.h` are not read; this file replaces both. A bad value gives the line number on stderr and in the bar, and that setting falls back to its default. goz still starts.
@@ -212,5 +221,6 @@ The stock example key-handler needs only the clipboard edit, and only on Wayland
 | Wheel zoom follows the pointer | Easier to inspect detail |
 | Corrupt files stay in the list | nsxiv removes them, and exits with an error if none are left; staying shows what failed |
 | Browsing continues during key-handler | nsxiv freezes and discards input until the script ends |
+| With `-r`, a folder's own images come before its subfolders | Same order as in recursive mode, so files can appear during the scan |
 | Info scripts can be cancelled | Slow scripts can't delay browsing |
 | TOML replaces X resources | Must work on Wayland |

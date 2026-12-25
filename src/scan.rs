@@ -10,41 +10,126 @@ use std::{
     io::{self, Read},
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::{Duration, Instant},
 };
 
+/// How often to pass on files, at most.
+const PAUSE: Duration = Duration::from_millis(100);
+
 pub enum Found {
-    /// The whole list, in place of what was known of it.
+    /// The first files of the list, in place of what was known of it.
     All(Vec<PathBuf>),
     /// More files, for the end of the list.
     More(Vec<PathBuf>),
     Warning(String),
 }
 
-/// Passes on files as they turn up, so that a slow pipe can be watched.
-pub fn scan(o: &Options, stdin: impl Read, found: &impl Fn(Found)) {
+/// Passes on files in order as they turn up, until told to `stop`, so that a
+/// slow pipe or a large tree can be watched.
+pub fn scan(o: &Options, stdin: impl Read, stop: &AtomicBool, found: &impl Fn(Found)) {
+    let mut walk = Walk {
+        o,
+        stop,
+        found,
+        files: Vec::new(),
+        sent: None,
+    };
     if o.stdin {
         let read = read_paths(stdin, o.null, |paths| {
-            found(Found::More(expand(paths, o, found)))
+            walk.expand(paths);
+            walk.send(true);
         });
         if let Err(e) = read {
             found(Found::Warning(format!("stdin: {e}")));
         }
-        return found(Found::More(expand(o.files.clone(), o, found)));
     }
-    if let [file] = o.files.as_slice()
-        && o.siblings
-        && !is_dir(file, o)
-    {
-        let mut files = Vec::new();
-        // The file itself reports what is wrong.
-        let _ = images_in(file.parent().unwrap_or(Path::new("")), o, &mut files);
-        if !files.contains(file) {
-            files.push(file.clone());
+    match o.files.as_slice() {
+        [file] if o.siblings && !o.stdin && !is_dir(file, o) => {
+            // The file itself reports what is wrong.
+            let _ = walk.folder(file.parent().unwrap_or(Path::new("")), Some(file));
         }
-        files.sort_by(|a, b| natural(a, b));
-        return found(Found::All(files));
+        files => walk.expand(files.to_vec()),
     }
-    found(Found::All(expand(o.files.clone(), o, found)));
+    walk.send(true);
+}
+
+struct Walk<'a, F> {
+    o: &'a Options,
+    stop: &'a AtomicBool,
+    found: &'a F,
+    /// Not passed on yet.
+    files: Vec<PathBuf>,
+    /// When some were passed on last.
+    sent: Option<Instant>,
+}
+
+impl<F: Fn(Found)> Walk<'_, F> {
+    /// Passes on what there is, if it is time or has to be `now`.
+    fn send(&mut self, now: bool) {
+        let files = match self.sent {
+            Some(sent) if self.files.is_empty() || !now && sent.elapsed() < PAUSE => return,
+            None if self.files.is_empty() && !now => return,
+            _ => std::mem::take(&mut self.files),
+        };
+        let first = self.sent.replace(Instant::now()).is_none();
+        (self.found)(if first {
+            Found::All(files)
+        } else {
+            Found::More(files)
+        });
+    }
+
+    /// Adds files, and the images in folders.
+    fn expand(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if !is_dir(&path, self.o) {
+                self.files.push(path);
+            } else if let Err(e) = self.folder(&path, None) {
+                (self.found)(Found::Warning(format!("{}: {e}", path.display())));
+            }
+        }
+    }
+
+    /// Adds the images in a folder, and `file` in any case. Those in its
+    /// subfolders follow, if they are wanted.
+    fn folder(&mut self, dir: &Path, file: Option<&PathBuf>) -> io::Result<()> {
+        let here = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let (mut files, mut folders) = (Vec::new(), Vec::new());
+        let mut entries = fs::read_dir(here);
+        for entry in entries.as_mut().into_iter().flatten().flatten() {
+            if self.stop.load(Relaxed) {
+                return Ok(());
+            }
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(b".") && !self.o.hidden {
+                continue;
+            }
+            let path = dir.join(name);
+            // Links to folders are not followed, because they can form loops.
+            if self.o.recursive && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(path);
+            } else if is_image(&path) && path.is_file() {
+                files.push(path);
+            }
+        }
+        // Closes the folder, as there can be many inside each other.
+        let result = entries.map(drop);
+        files.extend(file.filter(|file| !files.contains(file)).cloned());
+        files.sort_by(|a, b| natural(a, b));
+        folders.sort_by(|a, b| natural(a, b));
+        self.files.append(&mut files);
+        self.send(false);
+        for folder in folders {
+            // A folder that cannot be read should not hide the others.
+            let _ = self.folder(&folder, None);
+        }
+        result
+    }
 }
 
 /// A folder of the user, as an environment variable tells, or else in the home
@@ -93,47 +178,6 @@ fn read_paths(
     }
 }
 
-/// Replaces folders by the images in them.
-fn expand(paths: Vec<PathBuf>, o: &Options, found: &impl Fn(Found)) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for path in paths {
-        if !is_dir(&path, o) {
-            files.push(path);
-            continue;
-        }
-        let mut inside = Vec::new();
-        if let Err(e) = images_in(&path, o, &mut inside) {
-            found(Found::Warning(format!("{}: {e}", path.display())));
-        }
-        inside.sort_by(|a, b| natural(a, b));
-        files.append(&mut inside);
-    }
-    files
-}
-
-fn images_in(dir: &Path, o: &Options, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    let here = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    for entry in fs::read_dir(here)?.flatten() {
-        let name = entry.file_name();
-        if name.as_encoded_bytes().starts_with(b".") && !o.hidden {
-            continue;
-        }
-        let path = dir.join(name);
-        // Links to folders are not followed, because they can form loops.
-        if o.recursive && entry.file_type().is_ok_and(|t| t.is_dir()) {
-            // A folder that cannot be read should not hide the others.
-            let _ = images_in(&path, o, files);
-        } else if is_image(&path) && path.is_file() {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn is_image(path: &Path) -> bool {
     let jxl = path
         .extension()
@@ -174,7 +218,7 @@ fn take_number<'a>(s: &mut &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, os::unix::ffi::OsStrExt};
+    use std::{cell::RefCell, os::unix::ffi::OsStrExt, slice::from_ref};
 
     #[test]
     fn natural_order() {
@@ -190,7 +234,7 @@ mod tests {
     /// Runs a scan, and returns the files in order.
     fn found(o: &Options, stdin: &[u8]) -> Vec<PathBuf> {
         let files = RefCell::new(Vec::new());
-        scan(o, stdin, &|found| match found {
+        scan(o, stdin, &AtomicBool::new(false), &|found| match found {
             Found::All(all) => *files.borrow_mut() = all,
             Found::More(mut more) => files.borrow_mut().append(&mut more),
             Found::Warning(w) => panic!("{w}"),
@@ -247,6 +291,50 @@ mod tests {
         let files = found(&options(&[], &paths(&["30.png"])), b"");
         assert_eq!(files.len(), 32);
         assert!(files.is_sorted_by(|a, b| natural(a, b).is_lt()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn walks_trees_in_order_and_stops() {
+        let dir = std::env::temp_dir().join(format!("goz-tree-{}", std::process::id()));
+        let sorted = [
+            "b.png",
+            "z.png",
+            "2/x.png",
+            "2/a/1.png",
+            "10/1.png",
+            "çay/ığdır/1.png",
+            "çay/ığdır/şu/a.png",
+        ];
+        let sorted = sorted.map(|name| dir.join(name));
+        for file in &sorted {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        fs::create_dir_all(dir.join("5/empty")).unwrap();
+        fs::create_dir_all(dir.join(".hidden")).unwrap();
+        fs::write(dir.join(".hidden/1.png"), "").unwrap();
+        for (to, link) in [(&dir, "2/loop"), (&dir.join("2"), "3")] {
+            std::os::unix::fs::symlink(to, dir.join(link)).unwrap();
+        }
+        let o = options(&["-r"], &[dir.join("z.png")]);
+        assert_eq!(found(&o, b""), sorted);
+        assert_eq!(found(&options(&["-rH"], from_ref(&dir)), b"").len(), 8);
+        assert!(
+            options(&["-r", "--recursive=no"], from_ref(&dir))
+                == options(&[], std::slice::from_ref(&dir))
+        );
+
+        // The first files come at once, and those after a stop do not.
+        let (stop, files) = (AtomicBool::new(false), RefCell::new(Vec::new()));
+        scan(&o, io::empty(), &stop, &|found| match found {
+            Found::All(first) => {
+                stop.store(true, Relaxed);
+                *files.borrow_mut() = first;
+            }
+            _ => panic!("it went on"),
+        });
+        assert_eq!(*files.borrow(), sorted[..2]);
         fs::remove_dir_all(dir).unwrap();
     }
 

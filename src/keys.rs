@@ -7,7 +7,7 @@ use crate::{
     view::{self, Fit},
     watch,
 };
-use std::time::Instant;
+use std::{path::PathBuf, time::Instant};
 use winit::{
     event::{KeyEvent, MouseButton},
     keyboard::KeyLocation,
@@ -67,6 +67,7 @@ impl App {
             "quit" => self.quit = true,
             "pick-and-quit" => (self.quit, self.pick) = (true, true),
             "switch-mode" => self.switch(),
+            "recursive" => self.toggle_recursive(),
             "help" => self.panel.toggle(Topic::Help),
             "info" => self.panel.toggle(Topic::Info),
             "key-handler" => match self.scripts.unwritten {
@@ -105,11 +106,10 @@ impl App {
                 self.moved = true;
             }
             "reload" => {
-                let path = self.list.current();
-                self.oldest = self.loader.forget(|key| Some(&*key.0) == path);
-                if path.is_some_and(|path| watch::stamp(path).is_none()) {
-                    self.list.remove();
-                }
+                let path = self.list.current().map(PathBuf::from);
+                self.oldest = self.loader.forget(|key| Some(&key.0) == path.as_ref());
+                let gone = path.filter(|path| watch::stamp(path).is_none());
+                self.list.forget(&gone.into_iter().collect());
                 self.moved = true;
             }
             _ => return false,

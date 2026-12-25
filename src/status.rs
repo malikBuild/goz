@@ -168,6 +168,13 @@ impl App {
         } else if self.scripts.unwritten.is_some() {
             parts.push("running key-handler".into());
         }
+        if self.options.recursive {
+            parts.push("recursive".into());
+        }
+        // Before the first image is shown, this would only flicker.
+        if !self.listed && self.opened && !self.options.stdin {
+            parts.push("scanning".into());
+        }
         if let Some(count) = self.count {
             parts.push(count.to_string());
         }

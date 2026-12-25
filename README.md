@@ -25,7 +25,7 @@ cargo build --release
 ./target/release/goz FILE|DIRECTORY...
 ```
 
-Opening one file also lists the other images in its folder; `--siblings=no` turns that off. `goz -h` lists all flags, which follow nsxiv.
+Opening one file also lists the other images in its folder; `--siblings=no` turns that off. `Ctrl-r` or `-r` adds all subfolders. `goz -h` lists all flags, which follow nsxiv.
 
 To make goz the default app for the images it can open, or to undo that and return to the app before it:
 
@@ -61,6 +61,7 @@ These follow nsxiv. Type a number first to give a count, such as `200=` for 200%
 | `N` / `P` | Next / previous marked image |
 | `s` | Slideshow on or off, or with *count* seconds |
 | `r` / `D` | Reload / remove from the list (never deletes the file) |
+| `Ctrl-r` | Subfolders on or off; off returns to the folder of the current image |
 | `+` `-`, wheel | Zoom |
 | `=` | 100% |
 | `w` `W` `F` `e` `E` | Fit down, fit, fill, fit width, fit height |

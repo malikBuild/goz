@@ -14,7 +14,7 @@ usage: goz [-abcfHhiopqrtvZ0] [-A FPS] [-G GAMMA] [-g GEOMETRY] [-N NAME] [-n NU
 Files:   -i or '-' read paths from stdin    -r  search folders recursively
          -o  print marked paths at exit     -H  include hidden files
          -0  separate paths with NUL        -n  start at an image number
-         --siblings[=no], --assume-files
+         --siblings[=no], --recursive[=no], --assume-files
 Window:  -f  fullscreen   -b, --no-bar, --bar   -g WxH+X+Y   -N  app id
          -e  X11: open inside this window
 View:    -s d|f|F|w|h  fit down, fit, fill, width, height
@@ -152,7 +152,7 @@ const FLAGS: &[(&str, u8, Value)] = &[
     ("null", b'0', Never),
     ("private", b'p', Never),
     ("quiet", b'q', Never),
-    ("recursive", b'r', Never),
+    ("recursive", b'r', Optional),
     ("scale-mode", b's', Required),
     ("set-default", 0, Never),
     ("siblings", 0, Optional),
@@ -278,7 +278,7 @@ fn apply(
         "null" => o.null = true,
         "private" => o.private = true,
         "quiet" => o.quiet = true,
-        "recursive" => o.recursive = true,
+        "recursive" => o.recursive = on,
         "scale-mode" => {
             o.fit = match &*text {
                 "d" => Fit::Down,

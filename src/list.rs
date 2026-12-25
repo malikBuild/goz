@@ -1,7 +1,7 @@
 //! The files to browse, their marks, and the position among them.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -22,38 +22,86 @@ pub struct List {
     backward: bool,
     /// The file marked or unmarked last.
     last_mark: usize,
-}
-
-fn unmarked(files: Vec<PathBuf>) -> impl Iterator<Item = File> {
-    files.into_iter().map(|path| File {
-        path,
-        marked: false,
-    })
+    /// How many files at the end are left from the list before this one.
+    kept: usize,
+    /// Files the user took off the list.
+    removed: HashSet<PathBuf>,
 }
 
 impl List {
     pub fn new(files: Vec<PathBuf>) -> Self {
-        List {
-            files: unmarked(files).collect(),
-            ..Default::default()
-        }
+        let mut list = List::default();
+        list.append(files);
+        list
     }
 
-    /// Swaps in a longer list, staying on the current file.
-    pub fn replace(&mut self, files: Vec<PathBuf>) {
-        let same = |f: &PathBuf| Some(f.as_path()) == self.current();
-        let at = files.iter().position(same).unwrap_or(0);
-        let marked = self.is_marked();
-        *self = List::new(files);
-        self.start_at(at);
-        self.last_mark = at;
-        if marked {
-            self.toggle_mark();
+    /// Begins a new list. Of the old one, the current file and those marked
+    /// stay: at the end, unless `append` finds their place.
+    pub fn restart(&mut self) {
+        let at = self.at;
+        // A range begins at the current file if its beginning leaves.
+        let last = Some(self.last_mark).filter(|&i| self.get(i).is_some_and(|f| f.1));
+        let last = last.unwrap_or(at);
+        let files = std::mem::take(&mut self.files).into_iter().enumerate();
+        for (i, file) in files.filter(|(i, f)| *i == at || f.marked) {
+            if i == at {
+                self.start_at(self.files.len());
+            }
+            if i == last {
+                self.last_mark = self.files.len();
+            }
+            self.files.push(file);
         }
+        self.kept = self.files.len();
     }
 
+    /// Adds files, except those that were removed.
     pub fn append(&mut self, files: Vec<PathBuf>) {
-        self.files.extend(unmarked(files));
+        let start = self.files.len() - self.kept;
+        let kept = self.files.split_off(start);
+        // The same file can be there more than once.
+        let mut old = HashMap::<_, Vec<_>>::new();
+        for (i, file) in kept.iter().enumerate() {
+            old.entry(file.path.as_path()).or_default().push(i);
+        }
+        let mut places = vec![None; kept.len()];
+        for path in files {
+            if self.removed.contains(&path) {
+                continue;
+            }
+            let mut marked = false;
+            for i in old.remove(path.as_path()).unwrap_or_default() {
+                places[i] = Some(self.files.len());
+                marked |= kept[i].marked;
+            }
+            self.files.push(File { path, marked });
+        }
+        let found = self.files.len();
+        for (file, place) in kept.into_iter().zip(&mut places) {
+            if place.is_none() {
+                *place = Some(self.files.len());
+                self.files.push(file);
+            }
+        }
+        self.kept = self.files.len() - found;
+        let others = [&mut self.viewed, &mut self.previous, &mut self.last_mark];
+        for index in others.into_iter().chain([&mut self.at]) {
+            let place = index.checked_sub(start).and_then(|i| *places.get(i)?);
+            *index = place.unwrap_or(*index);
+        }
+    }
+
+    /// The marked files that are only listed for their mark.
+    pub fn strays(&self) -> usize {
+        let kept = self.files.iter().rev().take(self.kept);
+        kept.filter(|f| f.marked).count()
+    }
+
+    /// Whether the files are in more than one folder.
+    pub fn spread(&self) -> bool {
+        let mut folders = self.files.iter().map(|f| f.path.parent());
+        let first = folders.next();
+        folders.any(|folder| Some(folder) != first)
     }
 
     /// Makes this the first file to be viewed.
@@ -105,6 +153,7 @@ impl List {
 
     /// Takes the current file off the list; the next one becomes current.
     pub fn remove(&mut self) {
+        self.removed.extend(self.current().map(Path::to_path_buf));
         self.remove_at(self.at);
     }
 
@@ -119,6 +168,7 @@ impl List {
 
     fn remove_at(&mut self, at: usize) {
         if at < self.files.len() {
+            self.kept -= usize::from(at + self.kept >= self.files.len());
             self.files.remove(at);
         }
         let others = [&mut self.viewed, &mut self.previous, &mut self.last_mark];
@@ -279,11 +329,101 @@ mod tests {
         assert_eq!(l.neighbours(), ["2", "4"].map(PathBuf::from));
     }
 
+    /// Has a scan find files, in two parts.
+    fn rescan(l: &mut List, first: &[&str], more: &[&str]) {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect();
+        l.restart();
+        l.append(paths(first));
+        l.append(paths(more));
+    }
+
+    fn names(l: &List) -> String {
+        let names = l.files.iter().map(|f| f.path.to_str().unwrap());
+        names.collect::<Vec<_>>().join(" ")
+    }
+
     #[test]
-    fn replacing_keeps_the_place() {
+    fn scans_keep_the_file_marks_and_removals() {
+        let mut l = List::new(
+            ["a/1", "a/2", "a/3", "b/1", "b/2"]
+                .map(PathBuf::from)
+                .into(),
+        );
+        l.go(1);
+        l.remove();
+        for i in [0, 2, 3] {
+            l.mark(i, true);
+        }
+        l.go(2);
+        rescan(&mut l, &["b/1", "b/2"], &[]);
+        assert_eq!(names(&l), "b/1 b/2 a/1");
+        assert_eq!(
+            (at(&l), &*marks(&l), l.strays()),
+            ("b/1", "b/1 b/2 a/1 ", 1)
+        );
+        l.go(1);
+        l.view();
+        // The current file and one mark turn up late.
+        rescan(&mut l, &["a/1", "a/2", "a/3"], &["b/0", "b/1", "b/2"]);
+        assert_eq!(names(&l), "a/1 a/3 b/0 b/1 b/2");
+        assert_eq!(
+            (at(&l), &*marks(&l), l.strays()),
+            ("b/2", "a/1 b/1 b/2 ", 0)
+        );
+        l.go_previous();
+        assert_eq!(at(&l), "b/2", "no other was viewed since");
+    }
+
+    #[test]
+    fn what_is_not_found_can_change_during_a_scan() {
+        let mut l = list(5);
+        l.go(3);
+        l.invert_marks();
+        l.restart();
+        l.append(vec!["2".into(), "6".into()]);
+        assert_eq!(
+            (names(&l), at(&l), l.strays()),
+            ("2 6 1 3 4 5".into(), "4", 4)
+        );
+        l.remove();
+        l.go(1);
+        l.remove();
+        l.append(["4", "1", "7"].map(PathBuf::from).into());
+        assert_eq!(
+            (names(&l), at(&l), l.strays()),
+            ("2 1 7 3 5".into(), "1", 2)
+        );
+        l.forget(&["3".into(), "5".into()].into());
+        assert_eq!(l.strays(), 0);
+        rescan(&mut l, &[], &[]);
+        assert_eq!((names(&l), at(&l)), ("2 1".into(), "1"));
+        let mut l = List::default();
+        rescan(&mut l, &[], &["a"]);
+        assert_eq!(names(&l), "a");
+    }
+
+    #[test]
+    fn scans_keep_the_range_and_join_copies() {
+        let mut l = List::new(["a/1", "a/2", "a/3", "a/2"].map(PathBuf::from).into());
+        l.go(1);
+        l.toggle_mark();
+        l.go(3);
+        rescan(&mut l, &["a/1", "a/2"], &["a/3", "a/4"]);
+        assert_eq!((names(&l), at(&l)), ("a/1 a/2 a/3 a/4".into(), "a/2"));
+        assert!(!l.spread());
+        l.go(2);
+        rescan(&mut l, &["0"], &["a/1", "a/2", "a/3", "a/4"]);
+        assert!(l.spread());
+        l.go(4);
+        l.mark_range();
+        assert_eq!(marks(&l), "a/2 a/3 a/4 ");
+    }
+
+    #[test]
+    fn scanning_keeps_the_place() {
         let mut l = List::new(vec!["3".into()]);
         l.toggle_mark();
-        l.replace((1..=5).map(|i| i.to_string().into()).collect());
+        rescan(&mut l, &["1", "2", "3"], &["4", "5"]);
         assert_eq!((at(&l), l.number(), l.len()), ("3", 3, 5));
         assert_eq!(l.marked(false), [Path::new("3")]);
         l.go_previous();
