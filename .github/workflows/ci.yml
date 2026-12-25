@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # never stop tagging midway
 
 env:
   CARGO_INCREMENTAL: 0
@@ -40,3 +40,39 @@ jobs:
           restore-keys: cargo-${{ steps.rust.outputs.version }}-
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  tag:
+    needs: check
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the tag
+      actions: write # start release.yml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Tag a new version
+        shell: bash # adds pipefail
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=v$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[0].version')
+          # Lists refs by prefix; a missing tag is an empty list, so any error is a real one.
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
+            --jq ".[] | select(.ref == \"refs/tags/$tag\").object.sha")
+          if [[ -z "$sha" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          elif [[ "$sha" != "$GITHUB_SHA" ]]; then
+            echo "$tag already exists"
+            exit
+          fi
+          # This token's tags start no workflows, so start major releases here.
+          # A rerun gets here too, and starts the release only if it has no run yet.
+          if [[ "$tag" =~ ^v[1-9][0-9]*\.0\.0$ ]]; then
+            runs=$(gh run list --workflow release.yml --branch "$tag" --json databaseId --jq length)
+            if [[ "$runs" == 0 ]]; then
+              gh workflow run release.yml --ref "$tag" -f tag="$tag"
+            fi
+          fi

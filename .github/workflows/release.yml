@@ -1,7 +1,6 @@
 # To release: set `version` in Cargo.toml (its only source), run `cargo check` to
-# update Cargo.lock, commit and push, then tag that commit and push the tag:
-#   git tag v1.0.0 && git push origin v1.0.0
-# Major versions (vN.0.0, N >= 1) build on their own. Build any other tag by hand:
+# update Cargo.lock, commit and push to main. When CI passes, it tags that commit.
+# For major versions (vN.0.0, N >= 1) it also starts this build. Build others by hand:
 #   gh workflow run release.yml -f tag=v0.3.0
 # Versions are semantic: each milestone is 0.N.0, the finished first version 1.0.0.
 name: Release
@@ -16,6 +15,8 @@ on:
         required: true
 
 permissions: {}
+
+concurrency: release-${{ inputs.tag || github.ref_name }} # never publish a tag twice
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
