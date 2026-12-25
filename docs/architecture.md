@@ -16,7 +16,7 @@ Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts
 | UI | `egui 0.38.1`, `egui-winit 0.38.1` | Text, bar, grid and panels without a heavy toolkit |
 | Drawing | `egui_glow 0.38.1`, `glow 0.17`, `glutin 0.32.3`, `glutin-winit 0.5` | See below |
 | Common formats | `image 0.25.10` | GIF, WebP, PNG/APNG, JPEG, TIFF, BMP, ICO, QOI and others. No EXR: it adds 7 crates |
-| JPEG XL | `jxl 0.8.0` | Used directly: the `image` integration returns one frame only |
+| JPEG XL | `jxl 0.8.0` | Used directly: the `image` integration returns one frame only. SSE4.2, AVX and NEON code only: AVX-512 was no faster |
 | Colour | `moxcms 0.8` | Same line `image` uses; 0.9 would compile a second copy |
 | Resize | `fast_image_resize 6.2` | Thumbnails and coarse previews |
 | Exif | `kamadak-exif 0.6` | Orientation, and the thumbnail embedded in JPEGs |
@@ -37,6 +37,7 @@ decode      format detection, Decoder trait, one file per backend
 model       ImageInfo, Frame, Pixels
 loader      worker pool, priorities, cancellation, cache
 player      animation clock and frame queue
+runner      threads for a decoder, and its cancel flag (and color: conversion to sRGB)
 render      GL textures, tiles, shader (zoom, rotate, gamma, brightness, contrast)
 ui          bar, thumbnail grid, messages
 thumbs      thumbnail generation and disk cache
@@ -67,9 +68,10 @@ struct Pixels { size: (u32, u32), rgba8: Vec<u8> }   // sRGB, premultiplied alph
 ### Animation
 Animations are streamed. A worker keeps a small queue of decoded frames ahead of the player.
 
-- If all frames fit in 128 MB, keep them, so looping costs nothing. Otherwise hold only the queue, and restart the decoder at each loop.
-- Stepping backward in a streamed animation decodes again from the start. `jxl` can seek to a frame, so JXL can improve on this later.
-- If decoding falls behind, show frames late. Do not skip them.
+- If all frames fit in 128 MB, keep them in the cache and its budget, so looping costs nothing. Otherwise hold only the queue, and restart the decoder at each loop. A preload decodes the first frame only. *Measured:* a 1600x1200 GIF of 307 MB decoded used 190 MB, peaked at 286 MB, and took 45% of one core at 10 frames per second with software rendering.
+- Stepping backward in a streamed animation decodes again from the start (0.6 s for 39 frames of that GIF). `jxl` can seek to a frame, so JXL can improve on this later.
+- If decoding falls behind, show frames late. Do not skip them. On Wayland, an animation in a hidden window waits.
+- A GIF's loop count is the number of repeats after the first play, as in Firefox, Chrome and Safari; without one it plays once. The other formats store the total.
 
 ## 5. Decoding
 ```rust
@@ -95,7 +97,7 @@ fn open(source: Source, limits: Limits) -> Result<Box<dyn Decoder>, DecodeError>
 `flush_pixels` can also draw a progressive preview (tried on one file). It was not shown to help fast local files, so it is an option for slow storage, not part of this version.
 
 ### Truncated files
-A damaged file yields a `Frame` with `warning: Incomplete` where the published crate gives usable pixels, and an error otherwise. Read from the crate sources; not yet tested on real truncated files.
+In the code, a still image is one function and an animation is an iterator of frames; the trait arrives with the first backend that needs it. A damaged file yields a `Frame` with `warning: Incomplete` where the published crate gives usable pixels, and an error otherwise. Read from the crate sources; then tested on truncated files of each format.
 
 | Backend | Partial still image? |
 |---|---|
@@ -106,10 +108,10 @@ A damaged file yields a `Frame` with `warning: Incomplete` where the published c
 | WebP | No: error. Lossless pixels are unfinished until the last step, and lossy ones are returned only when complete |
 | Other formats | Not checked: error |
 
-**Animations** (GIF, WebP, APNG, JXL): a broken frame is dropped, not shown in part. If at least one good frame came first, `next_frame` errors, and the player loops the good frames with a notice.
+**Animations** (GIF, WebP, APNG, JXL): a broken frame is dropped, not shown in part. If at least one good frame came first, `next_frame` errors, and the player loops the good frames with a notice. Except in WebP: a file cut short does not open, and frames after a damaged one are dropped without a notice.
 
 ## 6. Safety against bad files
-`jxl 0.8.0` decoded 72 of its 82 sample files, and two of the 10 failures were **panics** (`squeeze_1px_tiles_tall`, `squeeze_1px_tiles_wide`). Eight of the 10, including both panics, decode with the same code on unreleased `main`. One is invalid by design. The last, `large_header`, needs `max_profile_level = Main10`. We set that, because valid files use it and `sample_limit`, which counts every channel, still bounds memory. Upgrade when a release contains the fixes; the guards below stay either way.
+`jxl 0.8.0` decoded 72 of its 82 sample files, and two of the 10 failures were **panics** (`squeeze_1px_tiles_tall`, `squeeze_1px_tiles_wide`). Eight of the 10, including both panics, decode with the same code on unreleased `main`. One is invalid by design. The last, `large_header`, needs `max_profile_level = Main10`. We set that, because valid files use it and `sample_limit`, which counts every channel, still bounds memory. With these settings goz opens 74 of the 82, counting the first frame of the invalid one. Upgrade when a release contains the fixes; the guards below stay either way.
 
 - Each decode call runs inside `catch_unwind`. A panic becomes `DecodeError::Crashed` and that decoder is dropped. Release builds must therefore keep `panic = "unwind"`.
 - Check dimensions before allocating. Defaults: 65,535 px per side and 1 GB decoded per frame.
@@ -119,10 +121,10 @@ A damaged file yields a `Frame` with `warning: Incomplete` where the published c
 ## 7. Loading
 **Workers:** `max(2, cores - 1)` threads share one priority queue: the current image, visible thumbnails, neighbours (next first, following the direction of travel), then other thumbnails. One worker is reserved for priority 1, so background work can never block opening an image.
 
-**Sharing the CPU.** `jxl` decodes on one thread unless we pass a parallel runner. A shared budget of one permit per core prevents oversubscription:
-- Background jobs (preloads, thumbnails) hold one permit each and decode on one thread. Together they use at most cores - 1.
-- The current image's runner takes every free permit, and asks again at each parallel step, so it speeds up as background jobs finish.
-- No new background job starts while the current image is decoding. Its helper threads are reused, not created per step.
+**Sharing the CPU.** `jxl` decodes on one thread unless we pass a parallel runner:
+- Background jobs (preloads, thumbnails) decode on one thread each. Together they use at most cores - 1.
+- The current image's runner uses one thread per core. Jobs already under way may compete with it for a moment, which the operating system shares out; counting free cores ourselves was tried and brought no gain.
+- No new background job starts while the current image is decoding. Helper threads are created per step: a 24 MP file takes four steps, so reusing them would gain nothing.
 
 **Cancellation.** Every job carries a number and a cancel flag. Moving on raises the flag, which makes the job's next file read fail. A decoder that has already read the whole file, such as JPEG, runs to the end. Results of cancelled jobs are dropped.
 
@@ -143,7 +145,7 @@ A damaged file yields a `Frame` with `warning: Incomplete` where the published c
 - Redraw only on input, a new result, or the next animation frame. Idle CPU use should be near zero.
 
 ## 9. Colour
-Workers convert from the embedded ICC profile to sRGB with `moxcms`. Files without a profile are treated as sRGB. A broken profile is ignored. RGB and grayscale profiles are applied; CMYK images are converted by the decoder without their profile. Display profiles and HDR output are out of scope for this version, so colours on wide-gamut screens may look oversaturated.
+Workers convert from the embedded ICC profile to sRGB with `moxcms`. Files without a profile are treated as sRGB. A broken profile is ignored. RGB and grayscale profiles are applied; CMYK images are converted by the decoder without their profile. HDR JPEG XL is tone mapped through the profile the decoder supplies: highlights are compressed, not clipped. Display profiles and HDR output are out of scope for this version, so colours on wide-gamut screens may look oversaturated.
 
 ## 10. Thumbnails
 - Location: `$XDG_CACHE_HOME/goz/`. Entries are named by a hash of the absolute path.
@@ -180,7 +182,7 @@ nsxiv stops responding until `key-handler` exits. göz does not.
 | Start to first pixels, 12 MP JPEG | under 250 ms |
 | Next image, preloaded | under 16 ms to visible (measured for 24 MP: about 90–130 ms with software rendering: 50–60 to copy 96 MB into the texture, 30–40 for mipmaps, the rest drawing. A GPU makes mipmaps itself, but the copy may still exceed 16 ms; not yet tried) |
 | Pan and zoom, 24 MP | 60 frames per second |
-| 24 MP JXL as current image, 4 threads | under 500 ms (measured: 418–456 ms) |
+| 24 MP JXL as current image, 4 threads | under 500 ms (decoding alone: 418–456 ms). *Measured* from launch to shown with software rendering: 320–380 ms for a 24 MP lossy photo and 940–1,030 ms for a lossless one. A 24 MP HDR photo takes 760–840 ms: about 500 to decode, 110 to convert its colours, 100 to upload |
 | 1,000 cached thumbnails | grid usable in under 300 ms |
 | Idle CPU | below 1% |
 | Memory, default budget | under 900 MB |

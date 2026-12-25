@@ -117,10 +117,17 @@ fn images_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
         .flatten()
         .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
         .map(|e| dir.join(e.file_name()))
-        .filter(|p| ImageFormat::from_path(p).is_ok_and(|f| f.reading_enabled()) && p.is_file())
+        .filter(|p| is_image(p) && p.is_file())
         .collect();
     files.sort_by(|a, b| natural(a, b));
     Ok(files)
+}
+
+fn is_image(path: &Path) -> bool {
+    let jxl = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jxl"));
+    jxl || ImageFormat::from_path(path).is_ok_and(|f| f.reading_enabled())
 }
 
 /// Orders names the way people do: ignoring case, and with 2 before 10.

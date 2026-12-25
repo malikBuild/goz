@@ -4,9 +4,9 @@ A small, keyboard-driven image viewer in Rust, for Wayland and X11. The command 
 
 <img src="docs/screenshots/image.png" width="49%" alt="An image open in göz"> <img src="docs/screenshots/transparency.png" width="49%" alt="A transparent image over a checkerboard">
 
-**Status:** early. It browses still images with zoom and pan, and loads the next and previous ones in advance. Animation, JPEG XL, thumbnails, marks and scripts are planned.
+**Status:** early. It browses images with zoom and pan, plays animations, and loads the next and previous files in advance. Thumbnails, marks and scripts are planned.
 
-**Formats:** PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, QOI, TGA, PNM, Radiance HDR and farbfeld. Animated files show their first frame.
+**Formats:** JPEG XL, PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, QOI, TGA, PNM, Radiance HDR and farbfeld. Animated JPEG XL, GIF, WebP and PNG files play. HDR is shown as standard range.
 
 ## Build and run
 
@@ -19,7 +19,7 @@ cargo build --release
 ./target/release/goz FILE|DIRECTORY...
 ```
 
-Opening one file also lists the other images in its folder; `--siblings=no` turns that off.
+Opening one file also lists the other images in its folder; `--siblings=no` turns that off. `--no-animate` opens animations paused.
 
 ## Keys
 
@@ -38,7 +38,13 @@ These follow nsxiv. Type a number first to give a count, such as `200=` for 200%
 | `w` `W` `F` `e` `E` | Fit down, fit, fill, fit width, fit height |
 | `h` `j` `k` `l`, arrows, left drag | Pan |
 | `H` `J` `K` `L`, `z` | Go to an edge, or the centre |
+| `Ctrl-a` `Ctrl-Space` | Play / stop an animation |
+| `Ctrl-n` / `Ctrl-p` | Next / previous frame, and pause |
 | `f` / `q` | Fullscreen / quit |
+
+## Versions
+
+Each milestone is `0.N.0`; the finished first version will be `1.0.0`. Pushing a major version tag builds a Linux x86_64 release (glibc 2.35 or newer). Build any other tag with `gh workflow run release.yml -f tag=v0.3.0`.
 
 ## Design
 
