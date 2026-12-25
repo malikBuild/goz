@@ -1,8 +1,8 @@
-//! Decodes images in the background, and keeps recent ones.
+//! Decodes images in the background, and keeps those that are near.
 
 use crate::{decode::Picture, runner::Runner};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -11,7 +11,8 @@ use std::{
     thread,
 };
 
-const BUDGET: usize = 512 << 20;
+/// The largest image to load in advance, or to keep.
+const LIMIT: usize = 128 << 20;
 
 pub type Outcome = Result<Arc<Picture>, String>;
 
@@ -30,6 +31,8 @@ pub struct Loaded {
 struct Job {
     id: u64,
     key: Key,
+    /// It started as a preload, which gives up on large images.
+    preload: bool,
     /// Set while it is the current file.
     urgent: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -38,7 +41,7 @@ struct Job {
 /// Decides what to decode next and what to keep. Knows nothing of threads.
 struct Queue {
     workers: usize,
-    budget: usize,
+    limit: usize,
     current: Option<Key>,
     /// Neither started nor kept yet, most urgent first.
     pending: VecDeque<Key>,
@@ -47,37 +50,35 @@ struct Queue {
     /// Workers in use, including those finishing a cancelled job.
     busy: usize,
     next_id: u64,
-    /// With the time of last use.
-    cache: HashMap<Key, (u64, Outcome)>,
-    clock: u64,
-    /// Whatever was used since then is wanted.
-    since: u64,
-}
-
-fn size(outcome: &Outcome) -> usize {
-    outcome.as_ref().map_or(0, |p| p.bytes())
+    cache: HashMap<Key, Outcome>,
 }
 
 impl Queue {
-    fn new(workers: usize, budget: usize) -> Self {
+    fn new(workers: usize, limit: usize) -> Self {
         Queue {
             workers,
-            budget,
+            limit,
             current: None,
             pending: VecDeque::new(),
             jobs: Vec::new(),
             busy: 0,
             next_id: 0,
             cache: HashMap::new(),
-            clock: 0,
-            since: 0,
         }
     }
 
-    /// Replaces everything asked for before, cancelling what is left out.
-    fn want(&mut self, current: Option<Key>, preload: Vec<Key>) {
-        self.since = self.clock + 1;
+    /// Replaces everything asked for before, and drops what is left out. The
+    /// current file is not loaded if it is `shown` already.
+    fn want(&mut self, current: Option<Key>, shown: bool, preload: Vec<Key>) {
+        // Once it is shown, it only waits to become a neighbour.
+        let alone = shown && preload.is_empty();
         let mut wanted: VecDeque<_> = current.iter().cloned().chain(preload).collect();
+        // Any thumbnail can fill in for the image. There can be thousands.
+        let near: HashSet<&Path> = wanted.iter().map(|key| &*key.0).collect();
+        self.cache.retain(|key, _| match key.1 {
+            0 => wanted.contains(key) && !alone,
+            _ => near.contains(&*key.0),
+        });
         self.jobs
             .retain(|job| wanted.contains(&job.key) || cancel(job));
         self.current = current;
@@ -85,7 +86,10 @@ impl Queue {
             let urgent = self.is_current(&job.key);
             job.urgent.store(urgent, Ordering::Relaxed);
         }
-        wanted.retain(|key| self.get(key).is_none() && !self.jobs.iter().any(|j| j.key == *key));
+        wanted.retain(|key| {
+            let loaded = self.cache.contains_key(key) || shown && self.is_current(key);
+            !loaded && !self.jobs.iter().any(|j| j.key == *key)
+        });
         self.pending = wanted;
     }
 
@@ -100,6 +104,7 @@ impl Queue {
         let job = Job {
             id: self.next_id,
             key: self.pending.pop_front()?,
+            preload: !urgent,
             urgent: Arc::new(AtomicBool::new(urgent)),
             cancel: Arc::default(),
         };
@@ -120,34 +125,17 @@ impl Queue {
             return false;
         };
         self.jobs.remove(i);
-        self.keep(&job.key, outcome);
-        true
-    }
-
-    /// Stores a result if there is room, in place of an earlier one.
-    fn keep(&mut self, key: &Key, outcome: &Outcome) {
-        let old = self.cache.get(key).map_or(0, |(_, o)| size(o));
-        let used = self.cache.values().map(|(_, o)| size(o)).sum::<usize>();
-        let mut used = used - old + size(outcome);
-        while used > self.budget {
-            let others = self.cache.iter().filter(|(k, _)| *k != key);
-            let oldest = others.min_by_key(|(_, (time, _))| *time);
-            let Some((oldest, _)) = oldest.filter(|(_, (time, _))| *time < self.since) else {
-                return;
-            };
-            let oldest = oldest.clone();
-            used -= self.cache.remove(&oldest).map_or(0, |(_, o)| size(&o));
+        if outcome.is_err() && job.preload && job.key.1 == 0 {
+            // It may just be too large. That matters once it is opened.
+            if self.is_current(&job.key) {
+                self.pending.push_front(job.key.clone());
+            }
+            return false;
         }
-        self.clock += 1;
-        let entry = (self.clock, outcome.clone());
-        self.cache.insert(key.clone(), entry);
-    }
-
-    fn get(&mut self, key: &Key) -> Option<Outcome> {
-        let (time, outcome) = self.cache.get_mut(key)?;
-        self.clock += 1;
-        *time = self.clock;
-        Some(outcome.clone())
+        if outcome.as_ref().map_or(0, |p| p.bytes()) <= self.limit {
+            self.cache.insert(job.key.clone(), outcome.clone());
+        }
+        true
     }
 
     fn forget(&mut self, gone: &dyn Fn(&Key) -> bool) {
@@ -174,7 +162,7 @@ impl Loader {
     ) -> Self {
         let cores = thread::available_parallelism().map_or(1, usize::from);
         let workers = cores.saturating_sub(1).max(2);
-        let shared = Arc::new((Mutex::new(Queue::new(workers, BUDGET)), Condvar::new()));
+        let shared = Arc::new((Mutex::new(Queue::new(workers, LIMIT)), Condvar::new()));
         for _ in 0..workers {
             let (shared, load, notify) = (shared.clone(), load.clone(), notify.clone());
             thread::spawn(move || {
@@ -189,6 +177,8 @@ impl Loader {
                     let runner = Runner {
                         urgent: job.urgent.clone(),
                         cancel: job.cancel.clone(),
+                        // Thumbnails do not hold on to the whole image.
+                        limit: if job.key.1 == 0 { LIMIT } else { 0 },
                     };
                     let outcome = load(&job.key, runner).map(Arc::new);
                     q = queue.lock().unwrap();
@@ -211,19 +201,13 @@ impl Loader {
         self.0.0.lock().unwrap()
     }
 
-    pub fn want(&self, current: Option<Key>, preload: Vec<Key>) {
-        self.queue().want(current, preload);
+    pub fn want(&self, current: Option<Key>, shown: bool, preload: Vec<Key>) {
+        self.queue().want(current, shown, preload);
         self.0.1.notify_all();
     }
 
     pub fn get(&self, path: &Path, side: u32) -> Option<Outcome> {
-        self.queue().get(&(path.into(), side))
-    }
-
-    /// Replaces what is kept of a file, once more of it is known.
-    pub fn keep(&self, path: &Path, picture: Picture) {
-        let outcome = Ok(Arc::new(picture));
-        self.queue().keep(&(path.into(), 0), &outcome);
+        self.queue().cache.get(&(path.into(), side)).cloned()
     }
 
     /// Drops what is known about some files, and all jobs. Results with an id
@@ -245,8 +229,7 @@ mod tests {
     fn picture(bytes: u32) -> Outcome {
         let image = RgbaImage::new(bytes / 4, 1);
         Ok(Arc::new(Picture {
-            frames: vec![Arc::new(Frame::new(image, Duration::ZERO))],
-            complete: true,
+            frame: Frame::new(image, Duration::ZERO),
             plays: None,
             incomplete: false,
             size: (bytes / 4, 1),
@@ -255,7 +238,7 @@ mod tests {
 
     fn want(q: &mut Queue, current: &str, preload: &[&str]) {
         let preload = preload.iter().map(|p| key(p)).collect();
-        q.want(Some(key(current)), preload);
+        q.want(Some(key(current)), false, preload);
     }
 
     fn key(path: &str) -> Key {
@@ -263,10 +246,10 @@ mod tests {
     }
 
     fn cached(q: &Queue) -> Vec<&str> {
-        let mut names: Vec<_> = q.cache.iter().map(|(k, (time, _))| (time, k)).collect();
-        names.sort_by_key(|(time, _)| *time);
-        let names = names.into_iter().map(|(_, k)| k.0.to_str().unwrap());
-        names.collect()
+        let names = q.cache.keys().map(|k| k.0.to_str().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -297,22 +280,9 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_animation_replaces_its_first_frame_if_it_fits() {
-        let mut q = Queue::new(3, 100);
-        want(&mut q, "a", &[]);
-        let job = q.start().unwrap();
-        q.finish(&job, &picture(20));
-        for (bytes, kept) in [(80, 80), (400, 80)] {
-            q.keep(&key("a"), &picture(bytes));
-            assert_eq!(q.get(&key("a")).unwrap().unwrap().bytes(), kept);
-            assert_eq!(q.cache.len(), 1);
-        }
-    }
-
-    #[test]
     fn stale_results_are_dropped() {
         let mut q = Queue::new(3, 1000);
-        q.want(None, vec![key("a"), key("b")]);
+        q.want(None, false, vec![key("a"), key("b")]);
         let [a, b] = [q.start().unwrap(), q.start().unwrap()];
         want(&mut q, "b", &["c"]);
         assert!(a.cancel.load(Ordering::Relaxed));
@@ -335,7 +305,7 @@ mod tests {
         let new = q.start().unwrap();
         assert!(!q.finish(&old, &picture(4)));
         assert!(q.finish(&new, &picture(8)));
-        assert_eq!(q.get(&key("a")).unwrap().unwrap().bytes(), 8);
+        assert_eq!(q.cache[&key("a")].as_ref().unwrap().bytes(), 8);
         assert_eq!(q.busy, 0);
     }
 
@@ -353,60 +323,71 @@ mod tests {
         assert!(q.start().unwrap().id >= oldest);
     }
 
-    #[test]
-    fn many_small_ones_make_way_for_a_large_one() {
-        let mut q = Queue::new(3, 100);
-        let keys = |side| (0..9).map(move |i| (i.to_string().into(), side));
-        for side in [1, 2] {
-            q.want(None, keys(side).collect());
-            while let Some(job) = q.start() {
-                q.finish(&job, &picture(8));
-            }
+    /// Runs every job there is.
+    fn work(q: &mut Queue, outcome: &Outcome) {
+        while let Some(job) = q.start() {
+            q.finish(&job, outcome);
         }
-        assert_eq!(q.cache.len(), 12);
-        assert!(keys(2).all(|k| q.get(&k).is_some()), "the older ones went");
-        want(&mut q, "big", &[]);
-        let job = q.start().unwrap();
-        q.finish(&job, &picture(80));
-        assert_eq!(q.cache.len(), 3);
     }
 
     #[test]
-    fn evicts_the_least_recently_used() {
-        let mut q = Queue::new(3, 100);
-        for name in ["a", "b", "c"] {
-            want(&mut q, name, &[]);
-            let job = q.start().unwrap();
-            q.finish(&job, &picture(32));
+    fn keeps_the_neighbours_and_nothing_else() {
+        let mut q = Queue::new(3, 1000);
+        for (current, near) in [("b", ["c", "a"]), ("c", ["d", "b"])] {
+            want(&mut q, current, &near);
+            work(&mut q, &picture(8));
+            // The current one stays, as the next step makes it a neighbour.
+            q.want(Some(key(current)), true, near.map(key).into());
+            assert_eq!(q.cache.len(), 3);
         }
-        q.get(&key("a"));
-        want(&mut q, "d", &[]);
-        let job = q.start().unwrap();
-        q.finish(&job, &picture(32));
-        assert_eq!(cached(&q), ["c", "a", "d"]);
+        assert_eq!(cached(&q), ["b", "c", "d"]);
+        want(&mut q, "z", &[]);
+        work(&mut q, &picture(8));
+        assert_eq!(cached(&q), ["z"]);
+        q.want(Some(key("z")), true, vec![]);
+        assert!(cached(&q).is_empty(), "it has no neighbours");
+        assert!(q.start().is_none(), "it is on screen");
     }
 
     #[test]
-    fn oversized_images_are_shown_but_not_kept_or_retried() {
-        let mut q = Queue::new(3, 100);
+    fn thumbnails_stay_to_fill_in_but_images_do_not() {
+        let mut q = Queue::new(3, 1000);
+        let small = |path: &str| (path.into(), 256);
+        q.want(None, false, vec![small("a"), small("b")]);
+        work(&mut q, &picture(8));
         want(&mut q, "a", &[]);
+        work(&mut q, &picture(8));
+        assert_eq!(cached(&q), ["a", "a"]);
+        q.want(None, false, vec![(("a").into(), 512)]);
+        assert!(q.cache.contains_key(&small("a")) && !q.cache.contains_key(&key("a")));
+    }
+
+    #[test]
+    fn large_images_are_shown_but_not_kept_or_retried() {
+        let mut q = Queue::new(3, 100);
+        want(&mut q, "a", &["b"]);
         let job = q.start().unwrap();
         assert!(q.finish(&job, &picture(400)));
         assert!(q.cache.is_empty());
-        assert!(q.start().is_none());
+        q.want(Some(key("a")), true, vec![key("b")]);
+        assert_eq!(q.start().unwrap().key, key("b"));
         want(&mut q, "a", &[]);
         assert!(q.start().is_some(), "asking again decodes again");
     }
 
     #[test]
-    fn preloads_never_push_out_a_wanted_image() {
-        let mut q = Queue::new(4, 100);
-        want(&mut q, "a", &["b"]);
-        for _ in 0..2 {
-            let job = q.start().unwrap();
-            q.finish(&job, &picture(80));
-        }
-        assert_eq!(cached(&q), ["a"]);
+    fn a_failed_preload_counts_once_the_file_is_opened() {
+        let mut q = Queue::new(3, 100);
+        let failed = Err("too large".into());
+        q.want(None, false, vec![key("a"), key("b")]);
+        let [a, b] = [q.start().unwrap(), q.start().unwrap()];
+        assert!(!q.finish(&a, &failed));
+        want(&mut q, "b", &[]);
+        assert!(!q.finish(&b, &failed), "opened while it was decoding");
+        let b = q.start().unwrap();
+        assert!(b.key == key("b") && !b.preload);
+        assert!(q.finish(&b, &failed));
+        assert_eq!(cached(&q), ["b"]);
     }
 
     #[test]
@@ -427,7 +408,7 @@ mod tests {
             let file = &files[at];
             let oldest = loader.forget(|k| k.0 == *file);
             let next = (files[(at + 1) % 6].clone(), 0);
-            loader.want(Some((file.clone(), 0)), vec![next]);
+            loader.want(Some((file.clone(), 0)), false, vec![next]);
             // Skipping some leaves jobs to cancel or to turn into preloads.
             if i % 3 == 0 {
                 continue;

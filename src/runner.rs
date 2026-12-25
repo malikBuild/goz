@@ -19,6 +19,14 @@ pub struct Runner {
     /// The user is waiting for this one, so it may use every core.
     pub urgent: Arc<AtomicBool>,
     pub cancel: Arc<AtomicBool>,
+    /// The most bytes to decode to while not urgent; zero is any number.
+    pub limit: usize,
+}
+
+impl Runner {
+    pub fn accepts(&self, bytes: u64) -> bool {
+        self.limit == 0 || bytes <= self.limit as u64 || self.urgent.load(Ordering::Relaxed)
+    }
 }
 
 impl JxlParallelRunner for Runner {

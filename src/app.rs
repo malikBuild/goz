@@ -24,7 +24,7 @@ use std::{
     cell::RefCell,
     error::Error,
     io::{Write, stdin, stdout},
-    path::{Path, PathBuf},
+    path::Path,
     process::ExitCode,
     sync::Arc,
     thread,
@@ -40,6 +40,8 @@ use winit::{
 
 /// How long the previous image stays before "loading" is shown.
 const PATIENCE: Duration = Duration::from_millis(150);
+/// How often to ask whether a minimized window is back.
+const RECHECK: Duration = Duration::from_millis(250);
 
 enum Event {
     Found(Found),
@@ -86,9 +88,11 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     pub slideshow: Slideshow,
     pub player: Option<Player>,
-    /// The last frame reached the screen. Wayland holds back redraws of a
-    /// hidden window, and its animation then waits too.
+    /// The last frame reached the screen. Without that, as in a hidden window,
+    /// an animation waits.
     drawn: bool,
+    /// When to ask again; `None` if the window is not minimized.
+    minimized: Option<Instant>,
     pub count: Option<u32>,
     pub ctrl: bool,
     pub press: Option<Press>,
@@ -180,6 +184,7 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         slideshow: Slideshow::new(options.slideshow),
         player: None,
         drawn: true,
+        minimized: None,
         count: None,
         ctrl: false,
         press: None,
@@ -233,7 +238,7 @@ impl App {
         if let Some(outcome) = self.loader.get(&path, 0) {
             return self.show(outcome);
         }
-        self.preload(Some(path));
+        self.preload(false);
         self.slideshow.loading();
         match self.status {
             Status::Loading => return self.blank(),
@@ -244,11 +249,11 @@ impl App {
         self.refresh();
     }
 
-    /// Has the files around the current one loaded, after an urgent one.
-    fn preload(&self, urgent: Option<PathBuf>) {
+    /// Has the current file loaded, unless it is `shown`, and those around it.
+    fn preload(&self, shown: bool) {
+        let current = self.list.current().map(|path| (path.into(), 0));
         let near = self.list.neighbours().into_iter().map(|path| (path, 0));
-        self.loader
-            .want(urgent.map(|path| (path, 0)), near.collect());
+        self.loader.want(current, shown, near.collect());
     }
 
     /// Takes the image away until there is another to show. A thumbnail, if
@@ -259,7 +264,7 @@ impl App {
         if let Some(gfx) = &mut self.gfx {
             gfx.renderer.clear();
             if let Some(Ok(thumb)) = thumb
-                && gfx.renderer.upload(&thumb.frames[0].image).is_ok()
+                && gfx.renderer.upload(&thumb.frame.image).is_ok()
             {
                 self.fit(thumb.size);
             }
@@ -292,11 +297,11 @@ impl App {
     }
 
     fn show(&mut self, outcome: Outcome) {
-        self.preload(None);
+        self.preload(true);
         let Some(gfx) = &mut self.gfx else { return };
         self.moved = false;
         let result = outcome.and_then(|picture| {
-            gfx.renderer.upload(&picture.frames[0].image)?;
+            gfx.renderer.upload(&picture.frame.image)?;
             Ok(picture)
         });
         match result {
@@ -345,21 +350,20 @@ impl App {
         };
         let state = |p: &Player| (p.position(), p.playing(), p.broken);
         let before = state(player);
-        let frame = player.tick(Instant::now());
+        let moved = player.tick(Instant::now());
         // The end of the file is news without a new frame.
         let changed = state(player) != before;
-        if let (Some(picture), Some(path)) = (player.take_picture(), self.list.current()) {
-            self.loader.keep(path, picture);
+        let changes = std::mem::take(&mut player.changes);
+        // Without the bar, a frame like the one before needs no drawing.
+        let same = player.playing() && changes.iter().all(|patch| patch.places.is_empty());
+        let patched = changes.iter().try_for_each(|p| gfx.renderer.patch(p));
+        if let Err(e) = patched {
+            self.fail(e);
+        } else if !changed || same && !self.show_bar {
+            return;
         }
-        if let Some(frame) = frame {
-            self.drawn = false;
-            if let Err(e) = gfx.renderer.upload(&frame.image) {
-                self.fail(e);
-            }
-        }
-        if changed {
-            self.refresh();
-        }
+        self.drawn = !moved;
+        self.refresh();
     }
 
     /// The list has grown. Before that it had a file to show, or not.
@@ -377,9 +381,18 @@ impl App {
         } else if !started {
             self.moved = self.list.current().is_some();
         } else if !self.waiting() {
-            self.preload(None);
+            self.preload(true);
             self.refresh();
         }
+    }
+
+    /// X11 goes on drawing a minimized window, and need not ask for a redraw
+    /// when it returns.
+    fn check_minimized(&mut self) {
+        let gfx = self.gfx.as_ref();
+        let minimized = gfx.and_then(|gfx| gfx.window.is_minimized()) == Some(true);
+        self.drawn = !minimized;
+        self.minimized = minimized.then(|| Instant::now() + RECHECK);
     }
 
     fn draw(&self) -> Result<(), Box<dyn Error>> {
@@ -465,7 +478,7 @@ impl ApplicationHandler<Event> for App {
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
             WindowEvent::RedrawRequested => {
-                self.drawn = true;
+                self.check_minimized();
                 if let Err(e) = self.draw() {
                     self.error = Some(e.to_string());
                 }
@@ -537,6 +550,9 @@ impl ApplicationHandler<Event> for App {
                 self.load();
             }
         }
+        if self.minimized.is_some_and(|time| time <= now) {
+            self.check_minimized();
+        }
         self.animate();
         // A bad file is fatal only if there is no other to move on to.
         let broken = matches!(self.status, Status::Broken(_));
@@ -555,6 +571,7 @@ impl ApplicationHandler<Event> for App {
             player.and_then(Player::deadline),
             self.slideshow.due,
             self.notice.as_ref().map(|n| n.1),
+            self.minimized.filter(|_| self.player.is_some()),
         ];
         let due = due.into_iter().flatten().min();
         event_loop.set_control_flow(due.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));

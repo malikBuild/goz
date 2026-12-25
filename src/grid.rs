@@ -5,6 +5,9 @@ use std::ops::Range;
 
 /// The sides of a cell, in logical pixels.
 const CELLS: [f64; 9] = [48.0, 64.0, 96.0, 128.0, 160.0, 256.0, 384.0, 512.0, 1024.0];
+/// The most files to load in advance on each side. The smallest cells would
+/// otherwise take hundreds of MB.
+const NEARBY: usize = 100;
 /// The room around a cell.
 const MARGIN: f64 = 8.0;
 
@@ -82,7 +85,7 @@ impl Grid {
     /// The files up to one screen below, then those above.
     pub fn nearby(&self) -> impl Iterator<Item = usize> + use<> {
         let Range { start, end } = self.visible();
-        let page = self.rows * self.columns;
+        let page = (self.rows * self.columns).min(NEARBY);
         (end..(end + page).min(self.len)).chain(start.saturating_sub(page)..start)
     }
 

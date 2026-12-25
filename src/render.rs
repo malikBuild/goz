@@ -2,11 +2,12 @@
 
 use crate::{
     bar::BROKEN,
+    player::Patch,
     view::{Turn, UPRIGHT, View},
 };
 use glow::HasContext;
 use image::RgbaImage;
-use std::{collections::HashMap, path::PathBuf, rc::Rc};
+use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 
 const TILE: u32 = 4096;
 pub const BACKGROUND: [u8; 3] = [26; 3];
@@ -61,6 +62,8 @@ struct Tile {
     area: [u32; 4],
     /// The same area inside the texture, as fractions.
     crop: [f32; 4],
+    /// The mipmaps, which only shrinking needs, are up to date.
+    mipmaps: Cell<bool>,
 }
 
 /// How to show the image, whatever its size and place.
@@ -108,7 +111,7 @@ pub struct Renderer {
 }
 
 /// Splits a length into (start, length) pieces of at most `max`.
-fn pieces(len: u32, max: u32) -> impl Iterator<Item = (u32, u32)> {
+pub fn pieces(len: u32, max: u32) -> impl Iterator<Item = (u32, u32)> {
     (0..len)
         .step_by(max as usize)
         .map(move |start| (start, max.min(len - start)))
@@ -165,31 +168,53 @@ impl Renderer {
             self.clear();
             self.allocate(image.dimensions())?;
         }
+        self.write([0, 0, image.width(), image.height()], image.as_raw());
+        self.check()
+    }
+
+    /// Changes parts of the image.
+    pub fn patch(&self, patch: &Patch) -> Result<(), String> {
+        let mut pixels = &patch.pixels[..];
+        for &place in &patch.places {
+            let (part, rest) = pixels.split_at(place[2] as usize * place[3] as usize * 4);
+            self.write(place, part);
+            pixels = rest;
+        }
+        self.check()
+    }
+
+    /// Replaces the pixels in a rectangle: x, y, width, height.
+    fn write(&self, [x, y, w, h]: [u32; 4], pixels: &[u8]) {
+        assert!(pixels.len() >= w as usize * h as usize * 4);
         let gl = &self.gl;
-        // SAFETY: the context is current. Every upload reads the `held`
-        // rectangle, which lies inside `image`.
-        unsafe {
-            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, image.width() as i32);
-            for tile in &self.tiles {
-                let [x, y, w, h] = tile.held.map(|v| v as i32);
+        for tile in &self.tiles {
+            let [tx, ty, tw, th] = tile.held;
+            let (left, top) = (x.max(tx), y.max(ty));
+            let (right, bottom) = ((x + w).min(tx + tw), (y + h).min(ty + th));
+            if left >= right || top >= bottom {
+                continue;
+            }
+            // SAFETY: the context is current. This reads the part of the
+            // rectangle that the tile holds, and `pixels` has all of it.
+            unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(tile.texture.id));
-                gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, x);
-                gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, y);
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, w as i32);
+                gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, (left - x) as i32);
+                gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, (top - y) as i32);
                 gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
                     0,
-                    0,
-                    0,
-                    w,
-                    h,
+                    (left - tx) as i32,
+                    (top - ty) as i32,
+                    (right - left) as i32,
+                    (bottom - top) as i32,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(image.as_raw())),
+                    glow::PixelUnpackData::Slice(Some(pixels)),
                 );
-                gl.generate_mipmap(glow::TEXTURE_2D);
             }
+            tile.mipmaps.set(false);
         }
-        self.check()
     }
 
     fn allocate(&mut self, (w, h): (u32, u32)) -> Result<(), String> {
@@ -223,6 +248,7 @@ impl Renderer {
                             tw as f32 / fw,
                             th as f32 / fh,
                         ],
+                        mipmaps: Cell::new(false),
                     });
                 }
             }
@@ -322,14 +348,14 @@ impl Renderer {
             gl.uniform_3_f32_slice(uniform("tone").as_ref(), &look.tone());
         }
         let (rect, crop, turn) = (uniform("rect"), uniform("crop"), uniform("turn"));
-        let quad = |tex: &Texture, [x, y, tw, th]: [f64; 4], part: &[f32; 4], by: &Turn, smooth| {
+        let quad = |tex: &Texture,
+                    [x, y, tw, th]: [f64; 4],
+                    part: &[f32; 4],
+                    by: &Turn,
+                    (small, large)| {
             if x >= w || y >= h || x + tw <= 0.0 || y + th <= 0.0 {
                 return;
             }
-            let (small, large) = match smooth {
-                true => (glow::LINEAR_MIPMAP_LINEAR, glow::LINEAR),
-                false => (glow::NEAREST, glow::NEAREST),
-            };
             let [[a, b], [c, d]] = by.map(|row| row.map(|v| v as f32));
             // SAFETY: the context is current and owns every object used here.
             unsafe {
@@ -348,11 +374,19 @@ impl Renderer {
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
         };
+        let nearest = (glow::NEAREST, glow::NEAREST);
+        let mipmaps = (glow::LINEAR_MIPMAP_LINEAR, glow::LINEAR);
         if let Some(view) = view {
             // Whole pixels keep a 100% image sharp.
             let [px, py] = view.pos.map(f64::round);
-            let smooth = look.anti_alias;
             let size = [self.size.0, self.size.1].map(f64::from);
+            // A thumbnail may fill in for a larger image.
+            let shrunk = view.img[0].max(view.img[1]) * view.zoom < size[0].max(size[1]);
+            let filter = match look.anti_alias {
+                false => nearest,
+                true if shrunk => mipmaps,
+                true => (glow::LINEAR, glow::LINEAR),
+            };
             for tile in &self.tiles {
                 let [x, y, tw, th] = tile.area.map(f64::from);
                 // Two opposite corners, as offsets from the image's middle.
@@ -368,22 +402,29 @@ impl Renderer {
                 // Very long, thin images would otherwise fall between pixels.
                 let [tw, th] = [0, 1].map(|i| (end[i] - start[i]).max(1.0));
                 let place = [px + start[0], py + start[1], tw, th];
-                quad(&tile.texture, place, &tile.crop, &view.turn, smooth);
+                if filter == mipmaps && !tile.mipmaps.replace(true) {
+                    // SAFETY: the context is current and owns the texture.
+                    unsafe {
+                        gl.bind_texture(glow::TEXTURE_2D, Some(tile.texture.id));
+                        gl.generate_mipmap(glow::TEXTURE_2D);
+                    }
+                }
+                quad(&tile.texture, place, &tile.crop, &view.turn, filter);
             }
         }
         let whole = [0.0, 0.0, 1.0, 1.0];
         for (place, texture) in shapes {
-            quad(texture, *place, &whole, &UPRIGHT, true);
+            quad(texture, *place, &whole, &UPRIGHT, mipmaps);
         }
         // SAFETY: the context is current.
         unsafe { gl.uniform_3_f32(uniform("tone").as_ref(), 1.0, 0.0, 1.0) };
         let bar = self.bar.as_ref().map_or(0.0, |(_, size)| size[1]);
         if let Some((texture, [mw, mh])) = &self.message {
             let y = ((h - bar - mh) / 2.0).round();
-            quad(texture, [0.0, y, *mw, *mh], &whole, &UPRIGHT, false);
+            quad(texture, [0.0, y, *mw, *mh], &whole, &UPRIGHT, nearest);
         }
         if let Some((texture, [bw, bh])) = &self.bar {
-            quad(texture, [0.0, h - bh, *bw, *bh], &whole, &UPRIGHT, false);
+            quad(texture, [0.0, h - bh, *bw, *bh], &whole, &UPRIGHT, nearest);
         }
     }
 }

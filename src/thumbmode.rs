@@ -62,7 +62,7 @@ impl App {
         let nearby = self.grid.nearby().map(|i| (i, SIDES[0]));
         let wanted = needed.chain(nearby);
         let wanted = wanted.filter_map(|(i, side)| Some((path(i)?, side)));
-        self.loader.want(None, wanted.collect());
+        self.loader.want(None, false, wanted.collect());
 
         let thumbs = &mut gfx.renderer.thumbs;
         thumbs.retain(|path, _| visible.contains(path));
@@ -83,7 +83,7 @@ impl App {
         let outcome = self.thumb(path);
         if let (Some(gfx), Some(outcome)) = (&mut self.gfx, outcome) {
             let thumb = outcome.and_then(|picture| {
-                let texture = gfx.renderer.small(&picture.frames[0].image)?;
+                let texture = gfx.renderer.small(&picture.frame.image)?;
                 Ok((texture, picture.size))
             });
             gfx.renderer.thumbs.insert(path.into(), thumb.ok());

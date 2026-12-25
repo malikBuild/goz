@@ -43,31 +43,28 @@ impl Frame {
 }
 
 pub struct Picture {
-    /// Never empty. Only the first frame of an animation, unless `complete`.
-    pub frames: Vec<Arc<Frame>>,
-    pub complete: bool,
+    /// The first one of an animation.
+    pub frame: Frame,
     /// How often an animation plays; `None` for a still image.
     pub plays: Option<LoopCount>,
     /// The file is damaged, and only part of it could be decoded.
     pub incomplete: bool,
-    /// The size of the whole image; the frames of a thumbnail are smaller.
+    /// The size of the whole image; the frame of a thumbnail is smaller.
     pub size: (u32, u32),
 }
 
 impl Picture {
-    /// A still image, or an animation that is not `complete`.
-    pub fn first(frame: Frame, plays: Option<LoopCount>, incomplete: bool) -> Self {
+    pub fn new(frame: Frame, plays: Option<LoopCount>, incomplete: bool) -> Self {
         Picture {
             size: frame.image.dimensions(),
-            frames: vec![Arc::new(frame)],
-            complete: plays.is_none(),
+            frame,
             plays,
             incomplete,
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.frames.iter().map(|f| f.image.len()).sum()
+        self.frame.image.len()
     }
 }
 
@@ -84,14 +81,14 @@ pub fn decode(path: &Path, runner: Runner) -> Result<Picture, String> {
         if is_jxl(&mut input)? {
             let mut jxl = Jxl::new(input, runner)?;
             let (frame, incomplete) = jxl.next_frame()?.ok_or("no image in the file")?;
-            return Ok(Picture::first(frame, jxl.plays, incomplete));
+            return Ok(Picture::new(frame, jxl.plays, incomplete));
         }
         if let Some(mut animation) = animation(path, runner.clone())?
             && let Some(Ok(frame)) = animation.frames.next()
         {
-            return Ok(Picture::first(frame, Some(animation.plays), false));
+            return Ok(Picture::new(frame, Some(animation.plays), false));
         }
-        still(path, input).map_err(message)
+        still(path, input, &runner).map_err(message)
     })
 }
 
@@ -249,7 +246,7 @@ impl Seek for Cancellable {
     }
 }
 
-fn still(path: &Path, input: Input) -> ImageResult<Picture> {
+fn still(path: &Path, input: Input, runner: &Runner) -> ImageResult<Picture> {
     let mut limits = limits();
     let mut reader = ImageReader::new(input);
     // The extension only matters when the content has no known signature.
@@ -266,6 +263,9 @@ fn still(path: &Path, input: Input) -> ImageResult<Picture> {
     let raw = decoder.total_bytes();
     let rgba = u64::from(w) * u64::from(h) * 4;
     limits.reserve(raw.max(rgba))?;
+    if !runner.accepts(rgba) {
+        limits.reserve(u64::MAX)?;
+    }
 
     let color = decoder.color_type();
     let profile = decoder.icc_profile().unwrap_or(None);
@@ -321,7 +321,7 @@ fn still(path: &Path, input: Input) -> ImageResult<Picture> {
     }
     let image = RgbaImage::from_raw(w, h, pixels).expect("the buffer matches the size");
     let frame = Frame::new(upright(image, orientation), Duration::ZERO);
-    Ok(Picture::first(frame, None, incomplete))
+    Ok(Picture::new(frame, None, incomplete))
 }
 
 /// Whether the main image reaches its end marker. The decoder does not say.
@@ -365,7 +365,7 @@ mod tests {
     fn premultiplies_and_ignores_a_wrong_extension() {
         let png = RgbaImage::from_pixel(1, 1, Rgba([200, 100, 0, 128]));
         let picture = decode_bytes("wrong.jpg", &encode(png, ImageFormat::Png)).unwrap();
-        assert_eq!(picture.frames[0].image.get_pixel(0, 0).0, [100, 50, 0, 128]);
+        assert_eq!(picture.frame.image.get_pixel(0, 0).0, [100, 50, 0, 128]);
         assert!(!picture.incomplete);
     }
 
@@ -403,7 +403,7 @@ mod tests {
         ] {
             let picture = decode_bytes("layout.png", &encode(image, ImageFormat::Png)).unwrap();
             assert!(
-                picture.frames[0].image.pixels().all(|p| p.0 == expected),
+                picture.frame.image.pixels().all(|p| p.0 == expected),
                 "{expected:?}"
             );
         }
@@ -424,10 +424,10 @@ mod tests {
             // The extension has to match for TGA, which has no signature.
             let name = format!("all.{}", format.extensions_str()[0]);
             let picture = decode_bytes(&name, &encode(image, format)).unwrap();
-            assert_eq!(picture.frames[0].image.dimensions(), (8, 8), "{format:?}");
+            assert_eq!(picture.frame.image.dimensions(), (8, 8), "{format:?}");
             if format != Hdr {
                 assert_eq!(
-                    picture.frames[0].image.get_pixel(4, 4).0,
+                    picture.frame.image.get_pixel(4, 4).0,
                     [200, 90, 30, 255],
                     "{format:?}"
                 );
@@ -442,7 +442,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("goz-{}-{name}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let first = decode(&path, Runner::default()).unwrap();
-        assert!(first.frames.len() == 1 && !first.complete);
+        assert!(first.plays.is_some());
         let mut animation = animation(&path, Runner::default()).unwrap().unwrap();
         std::fs::remove_file(path).unwrap();
         let (mut frames, mut broken) = (Vec::new(), false);
@@ -572,8 +572,8 @@ mod tests {
     fn opens_jpeg_xl() {
         let alpha = include_bytes!("../testdata/3x3a_srgb_lossless.jxl");
         let picture = decode_bytes("wrong.png", alpha).unwrap();
-        assert!(picture.complete && !picture.incomplete);
-        let image = &picture.frames[0].image;
+        assert!(picture.plays.is_none() && !picture.incomplete);
+        let image = &picture.frame.image;
         assert_eq!(image.dimensions(), (3, 3));
         assert_eq!(image.get_pixel(0, 0).0, [128, 0, 0, 128], "premultiplied");
         assert_eq!(image.get_pixel(0, 1).0, [65, 31, 31, 128]);
@@ -581,8 +581,8 @@ mod tests {
         let upright = include_bytes!("../testdata/orientation1_identity.jxl");
         let turned = include_bytes!("../testdata/orientation6_rotate_90_cw.jxl");
         let [a, b] = [&upright[..], turned].map(|f| decode_bytes("turn.jxl", f).unwrap());
-        let expected = image::imageops::rotate90(&a.frames[0].image);
-        assert!(b.frames[0].image == expected, "turned once");
+        let expected = image::imageops::rotate90(&a.frame.image);
+        assert!(b.frame.image == expected, "turned once");
     }
 
     #[test]
@@ -636,7 +636,7 @@ mod tests {
             let cut = decode_bytes(name, &bytes[..bytes.len() / 2]).unwrap();
             assert!(cut.incomplete, "{name}");
             if name == "cut16.png" {
-                assert!((199..=201).contains(&cut.frames[0].image.get_pixel(5, 5)[0]));
+                assert!((199..=201).contains(&cut.frame.image.get_pixel(5, 5)[0]));
             }
         }
     }
@@ -667,6 +667,22 @@ mod tests {
             guard::<()>(|| panic!()).err().unwrap(),
             "the decoder crashed"
         );
+    }
+
+    #[test]
+    fn preloads_give_up_on_large_images() {
+        let png = encode(RgbaImage::new(9, 9), ImageFormat::Png);
+        let path = std::env::temp_dir().join(format!("goz-{}-large.png", std::process::id()));
+        std::fs::write(&path, png).unwrap();
+        for (limit, urgent, opens) in [(323, false, false), (324, false, true), (323, true, true)] {
+            let runner = Runner {
+                limit,
+                ..Default::default()
+            };
+            runner.urgent.store(urgent, Ordering::Relaxed);
+            assert_eq!(decode(&path, runner).is_ok(), opens);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

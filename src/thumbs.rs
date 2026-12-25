@@ -78,7 +78,7 @@ fn load(file: &Path, side: u32, source: &[u8]) -> Option<Picture> {
     let frame = Frame::new(RgbaImage::from_raw(w, h, pixels)?, Duration::ZERO);
     Some(Picture {
         size,
-        ..Picture::first(frame, None, false)
+        ..Picture::new(frame, None, false)
     })
 }
 
@@ -94,7 +94,7 @@ fn store(file: &Path, picture: &Picture, source: &[u8]) -> io::Result<()> {
     let mut encoder = WebPEncoder::new_lossless(&mut bytes);
     // WebP can hold these.
     let _ = encoder.set_exif_metadata(notes);
-    let image = &picture.frames[0].image;
+    let image = &picture.frame.image;
     let encoded = image.write_with_encoder(encoder);
     encoded.map_err(io::Error::other)?;
 
@@ -117,11 +117,11 @@ fn shrink(picture: Picture, side: u32) -> Picture {
         return picture;
     }
     let to = |v: u32| (u64::from(v) * u64::from(side) / u64::from(longest)).max(1) as u32;
-    let image = imageops::thumbnail(&picture.frames[0].image, to(w), to(h));
+    let image = imageops::thumbnail(&picture.frame.image, to(w), to(h));
     let frame = Frame::new(image, Duration::ZERO);
     Picture {
         size: (w, h),
-        ..Picture::first(frame, None, picture.incomplete)
+        ..Picture::new(frame, None, picture.incomplete)
     }
 }
 
@@ -274,7 +274,7 @@ mod tests {
         let (picture, stored) = thumbs.get(path, side, Runner::default()).unwrap();
         stored.unwrap();
         assert_eq!(picture.size, (600, 300));
-        let image = &picture.frames[0].image;
+        let image = &picture.frame.image;
         assert_eq!(image.dimensions(), (side.min(600), side.min(600) / 2));
         image.get_pixel(5, 5).0
     }

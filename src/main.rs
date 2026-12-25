@@ -25,7 +25,23 @@ use std::{
     process::ExitCode,
 };
 
+/// Has memory for pixels go back to the system as soon as it is freed. By
+/// default glibc begins to hold on to it, for each thread, after the first use.
+fn return_memory() {
+    #[cfg(target_env = "gnu")]
+    {
+        use std::ffi::c_int;
+        unsafe extern "C" {
+            fn mallopt(param: c_int, value: c_int) -> c_int;
+        }
+        const M_MMAP_THRESHOLD: c_int = -3;
+        // SAFETY: this is the function of glibc, and no other thread runs yet.
+        unsafe { mallopt(M_MMAP_THRESHOLD, 256 << 10) };
+    }
+}
+
 fn main() -> ExitCode {
+    return_memory();
     let options = match args::parse(std::env::args_os().skip(1)) {
         Ok(options) => options,
         Err((code, text)) => {

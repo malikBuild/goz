@@ -7,7 +7,7 @@ Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts
 1. The UI thread never decodes, reads directories, or waits for a script.
 2. Every file becomes the same internal model, so all animated formats share one player.
 3. A broken file shows an error for that file. It does not close the viewer.
-4. Memory has a fixed budget, whatever the folder size.
+4. Memory use does not grow with the folder size.
 
 ## 2. Dependencies
 | Need | Choice | Reason |
@@ -75,9 +75,10 @@ struct Pixels { size: (u32, u32), rgba8: Vec<u8> }   // sRGB, premultiplied alph
 ### Animation
 Animations are streamed. A worker keeps a small queue of decoded frames ahead of the player.
 
-- If all frames fit in 128 MB, keep them in the cache and its budget, so looping costs nothing. Otherwise hold only the queue, and restart the decoder at each loop. A preload decodes the first frame only. *Measured:* a 1600x1200 GIF of 307 MB decoded used 190 MB, peaked at 286 MB, and took 45% of one core at 10 frames per second with software rendering.
+- **Frames are kept as changes.** The decoding thread compares each whole frame with the one before, in squares of 32 px, and passes on only the squares that differ. Only those are kept and uploaded, whatever the format. If they fit in 128 MB, looping decodes nothing. Otherwise only the queue is held, and the file is decoded again at each loop. The player owns these frames; the cache holds an animation's first frame at most.
+- *Measured* with software rendering on a 1920x1080 pixel-art GIF at 20 frames per second whose lights flicker: göz itself, without the driver's threads, went from 55% of a core to 3%, and 150 frames took about 90 MB instead of 1.2 GB. A GIF in which every pixel changes gains nothing: 800x600 past the limit still takes about 20% of a core to decode.
 - Stepping backward in a streamed animation decodes again from the start (0.6 s for 39 frames of that GIF). `jxl` can seek to a frame, so JXL can improve on this later.
-- If decoding falls behind, show frames late. Do not skip them. On Wayland, an animation in a hidden window waits.
+- If decoding falls behind, show frames late. Do not skip them. An animation in a hidden window waits: Wayland holds back redraws, and on X11 we ask whether the window is minimized, and while it is, four times a second whether it is back, because window managers need not ask for a redraw then. X11 does not tell of a window that is covered, or hidden without being marked as minimized.
 - A GIF's loop count is the number of repeats after the first play, as in Firefox, Chrome and Safari; without one it plays once. The other formats store the total.
 
 ## 5. Decoding
@@ -126,7 +127,7 @@ In the code, a still image is one function and an animation is an iterator of fr
 - `catch_unwind` does not stop out-of-memory aborts or stack overflows. A separate decoding process would, and is left as a possible later change.
 
 ## 7. Loading
-**Workers:** `max(2, cores - 1)` threads share one priority queue: the current image, then its neighbours (next first, following the direction of travel). In thumbnail mode it holds instead the visible thumbnails, then those one screen below and one above. Nothing else is made in advance, so a folder of 20,000 files causes no more work than a small one; `--update-cache` makes the rest. One worker is reserved for priority 1, so background work can never block opening an image.
+**Workers:** `max(2, cores - 1)` threads share one priority queue: the current image, then its neighbours (next first, following the direction of travel). In thumbnail mode it holds instead the visible thumbnails, then those one screen below and one above, 100 each way at most. Nothing else is made in advance, so a folder of 20,000 files causes no more work than a small one; `--update-cache` makes the rest. One worker is reserved for priority 1, so background work can never block opening an image.
 
 **Sharing the CPU.** `jxl` decodes on one thread unless we pass a parallel runner:
 - Background jobs (preloads, thumbnails) decode on one thread each. Together they use at most cores - 1.
@@ -139,14 +140,18 @@ In the code, a still image is one function and an animation is an iterator of fr
 
 **Fast navigation.** While a key is held, decode only the image landed on. Key presses that arrive together cause one load, so slow uploads never leave a backlog to work through. Until it is ready, show its thumbnail scaled up, if it is in memory; reading one from disk is left to later. The bar shows a loading mark after 150 ms.
 
-**Memory.** A least-recently-used cache holds decoded images, 512 MB by default. A 24-megapixel image takes about 95 MB. The current image is on the GPU, so its pixels may be evicted; an image larger than the budget is shown but not kept. A preload never pushes out another wanted image. *Measured* over a folder of 24 MP JPEGs with software rendering, where textures also use main memory: 850 MB in use and a peak of 1,000–1,110 MB. That is about 460 MB of cached images, 245 MB for the current and previous textures (the driver frees the old one late), up to 275 MB for three decodes under way, and 90 MB for the program and driver. Thumbnails share the budget; only those on screen or within a page of it are textures. With 20,000 files goz used 144 MB at first, 715 MB after paging through 8,000 of them and 752 MB at the end; with the smallest cells, 890 MB at most. The budget covers the cache only. On a GPU most of the texture memory should move to the card.
+**Memory.** Decoded pixels are kept for the current image and its two neighbours only; the rest is dropped as soon as the user moves on, so memory use does not grow with the number of images seen. Going back further decodes again. The current image's pixels could go once they are on the GPU, but it becomes a neighbour with the next step, and would then need decoding again; they are dropped if there is no neighbour. An image over 128 MB (33 megapixels) is neither loaded in advance nor kept. Thumbnails are kept while they are on screen or nearby, as the disk cache has the rest.
+
+Freed pixels must also go back to the system. By default glibc raises the size from which it does that, up to 32 MB, so `main` fixes it at 256 KB. That saved 20 to 45 MB with large GIFs and photos.
+
+*Measured* with software rendering, where textures also use main memory. After 30 and after 200 images it was the same: 147 MB for 2 MP photos (757 before, with a 512 MB cache) and 510 MB for 24 MP ones (716 before). Those 510 MB are 275 for three images, about 120 for the texture and its mipmaps, and the rest for the program and driver. While moving quickly, decodes under way added up to 180 MB. The smallest thumbnails in a 1920x1080 window took 400 MB at first (570 before) and up to 500 while paging (1,240 before); in a 3840x2160 one, 1.2 GB. On a GPU the texture memory should move to the card; not yet tried.
 
 **File changes.** `notify` watches the current file's directory, because editors often save by replacing the file. Events are grouped for 100 ms, then the image reloads with zoom and position kept.
 
 ## 8. Drawing
 - Upload once per frame of content. Zoom, pan, rotate, flip, gamma, brightness and contrast are shader inputs, so they never decode or upload again.
 - **Large images** use one texture when the GPU allows it. Larger ones are split into tiles of 4096 px that share a one-pixel border to avoid seams. Milestone 1 uploads all tiles at once; uploading only visible ones, a few per frame, comes with the loader.
-- When zoomed out, GPU mipmaps avoid shimmer. A reduced copy made by a worker can replace them if tile uploads prove slow.
+- When zoomed out, GPU mipmaps avoid shimmer. They are made only when first needed, so an animation at 100% or more never pays for them. A reduced copy made by a worker can replace them if tile uploads prove slow.
 - Smooth filtering by default; nearest-neighbour when anti-aliasing is off.
 - Alpha is premultiplied by the worker, because filtering straight alpha bleeds hidden colours. The shader adds the checkerboard or background colour.
 - Redraw only on input, a new result, or the next animation frame. Idle CPU use should be near zero.
@@ -180,7 +185,7 @@ nsxiv stops responding until `key-handler` exits. göz does not.
 | Unit | `app` actions, list and marks, zoom arithmetic, animation clock |
 | Decode samples | Frame count, delays, loops, orientation, ICC, and pixel hashes per format |
 | Bad files | Truncated (each row of the section 5 table), oversized, wrong extension, and the two `jxl` panic files |
-| Concurrency | Late results never replace the current image; cache stays under budget |
+| Concurrency | Late results never replace the current image; only near images stay in memory |
 | Scripts | nsxiv's example handler format, names with spaces and newlines, slow script |
 | Smoke | Open, navigate and quit under virtual X11 and Wayland displays |
 
@@ -194,7 +199,7 @@ nsxiv stops responding until `key-handler` exits. göz does not.
 | 24 MP JXL as current image, 4 threads | under 500 ms (decoding alone: 418–456 ms). *Measured* from launch to shown with software rendering: 320–380 ms for a 24 MP lossy photo and 940–1,030 ms for a lossless one. A 24 MP HDR photo takes 760–840 ms: about 500 to decode, 110 to convert its colours, 100 to upload |
 | 1,000 cached thumbnails | grid usable in under 300 ms (*measured* from launch with software rendering: 145–172 ms; 505 on the very first start, when the driver compiles its shaders). Without a cache, 18 JPEGs of 12 and 24 MP took 2.1 s and six 24 MP JXLs 2.8 s |
 | Idle CPU | below 1% |
-| Memory, default budget | under 900 MB |
+| Memory | under 200 MB for ordinary photos and GIFs, under 700 MB for 24 MP photos |
 
 ## 13. Risks
 | Risk | Response |

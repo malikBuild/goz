@@ -69,6 +69,9 @@ impl Jxl {
         if w.max(h) > MAX_SIDE as usize || bytes > MAX_BYTES {
             return Err(format!("too large: {w}x{h}"));
         }
+        if !runner.accepts(bytes) {
+            return Err("too large to load in advance".into());
+        }
         let channels = &info.extra_channels;
         let alpha = channels.iter().any(|c| c.ec_type == ExtraChannel::Alpha);
         let plays = info
