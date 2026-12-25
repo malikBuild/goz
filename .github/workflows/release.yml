@@ -1,0 +1,59 @@
+# To release: set `version` in Cargo.toml (its only source), run `cargo check` to
+# update Cargo.lock, commit and push, then tag that commit and push the tag:
+#   git tag v1.0.0 && git push origin v1.0.0
+# Major versions (vN.0.0, N >= 1) build on their own. Build any other tag by hand:
+#   gh workflow run release.yml -f tag=v0.3.0
+# Versions are semantic: each milestone is 0.N.0, the finished first version 1.0.0.
+name: Release
+
+on:
+  push:
+    tags: ['v[1-9].0.0', 'v[1-9][0-9]+.0.0']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag, such as v0.3.0
+        required: true
+
+permissions: {}
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    # Oldest runner not being retired; the binary needs glibc 2.35 or newer.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Check the version
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[0].version')
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "The tag does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && ! "$TAG" =~ ^v[1-9][0-9]*\.0\.0$ ]]; then
+            echo "Only major versions are built on push"
+            exit 1
+          fi
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          shopt -s nullglob
+          name="goz-$TAG-x86_64-linux"
+          mkdir "$name"
+          cp target/release/goz README.md LICENSE* COPYING* "$name"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" "goz-$TAG-x86_64-linux.tar.gz"{,.sha256} --verify-tag --generate-notes
