@@ -50,11 +50,15 @@ pub struct Picture {
     pub plays: Option<LoopCount>,
     /// The file is damaged, and only part of it could be decoded.
     pub incomplete: bool,
+    /// The size of the whole image; the frames of a thumbnail are smaller.
+    pub size: (u32, u32),
 }
 
 impl Picture {
-    fn first(frame: Frame, plays: Option<LoopCount>, incomplete: bool) -> Self {
+    /// A still image, or an animation that is not `complete`.
+    pub fn first(frame: Frame, plays: Option<LoopCount>, incomplete: bool) -> Self {
         Picture {
+            size: frame.image.dimensions(),
             frames: vec![Arc::new(frame)],
             complete: plays.is_none(),
             plays,

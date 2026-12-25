@@ -14,7 +14,9 @@ struct File {
 pub struct List {
     files: Vec<File>,
     at: usize,
-    /// The file viewed before this one.
+    /// The file opened last. Differs from `at` while another is selected.
+    viewed: usize,
+    /// The file viewed before that one.
     previous: usize,
     backward: bool,
     /// The file marked or unmarked last.
@@ -55,8 +57,19 @@ impl List {
 
     /// Makes this the first file to be viewed.
     pub fn start_at(&mut self, at: usize) {
-        self.at = at;
-        self.previous = at;
+        (self.at, self.viewed, self.previous) = (at, at, at);
+    }
+
+    /// The current file is being opened.
+    pub fn view(&mut self) {
+        if self.viewed != self.at {
+            self.previous = std::mem::replace(&mut self.viewed, self.at);
+        }
+    }
+
+    pub fn get(&self, index: usize) -> Option<(&Path, bool)> {
+        let file = self.files.get(index)?;
+        Some((&file.path, file.marked))
     }
 
     pub fn current(&self) -> Option<&Path> {
@@ -77,7 +90,7 @@ impl List {
         let to = to.min(self.files.len().saturating_sub(1));
         if to != self.at {
             self.backward = to < self.at;
-            self.previous = std::mem::replace(&mut self.at, to);
+            self.at = to;
         }
     }
 
@@ -94,7 +107,7 @@ impl List {
         if self.at < self.files.len() {
             self.files.remove(self.at);
         }
-        for index in [&mut self.previous, &mut self.last_mark] {
+        for index in [&mut self.viewed, &mut self.previous, &mut self.last_mark] {
             if *index > self.at {
                 *index -= 1;
             }
@@ -117,11 +130,15 @@ impl List {
         self.files.get(self.at).is_some_and(|f| f.marked)
     }
 
-    pub fn toggle_mark(&mut self) {
-        if let Some(file) = self.files.get_mut(self.at) {
-            file.marked = !file.marked;
-            self.last_mark = self.at;
+    pub fn mark(&mut self, index: usize, marked: bool) {
+        if let Some(file) = self.files.get_mut(index) {
+            file.marked = marked;
+            self.last_mark = index;
         }
+    }
+
+    pub fn toggle_mark(&mut self) {
+        self.mark(self.at, !self.is_marked());
     }
 
     /// Gives every file from the last one marked or unmarked up to the current
@@ -203,10 +220,16 @@ mod tests {
     fn previous_swaps_and_survives_removal() {
         let mut l = list(9);
         l.go(7);
+        l.view();
+        l.view();
+        l.go(5);
         l.go(2);
+        l.view();
         l.go_previous();
-        assert_eq!(at(&l), "8");
+        l.view();
+        assert_eq!(at(&l), "8", "the sixth was only selected");
         l.go_previous();
+        l.view();
         l.remove();
         assert_eq!(at(&l), "4");
         l.go_previous();

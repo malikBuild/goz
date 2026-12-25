@@ -60,6 +60,16 @@ pub fn message(text: &mut Text, lines: [&str; 2], width: u32, scale: f64) -> Rgb
     image
 }
 
+/// A coloured square, with a white character in the middle.
+pub fn badge(text: &mut Text, sign: &str, [r, g, b]: [u8; 3]) -> RgbaImage {
+    let mut image = RgbaImage::from_pixel(64, 64, Rgba([r, g, b, 255]));
+    let x = (64.0 - text.width(sign, 64.0)) / 2.0;
+    // The asterisk sits higher than other signs.
+    let y = if sign == "*" { 67.0 } else { 54.0 };
+    text.draw(&mut image, sign, 64.0, x, y);
+    image
+}
+
 /// File names may hold line breaks and other control characters.
 fn printable(text: &str) -> String {
     text.replace(char::is_control, "\u{FFFD}")

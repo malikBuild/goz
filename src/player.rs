@@ -265,6 +265,7 @@ impl Player {
             complete: true,
             plays: Some(self.plays),
             incomplete: self.broken,
+            size: self.kept[0].image.dimensions(),
         })
     }
 
@@ -360,6 +361,7 @@ mod tests {
             complete: false,
             plays: Some(NonZeroU32::new(plays).map_or(LoopCount::Infinite, LoopCount::Finite)),
             incomplete: false,
+            size: (1, 1),
         };
         let now = Instant::now();
         (

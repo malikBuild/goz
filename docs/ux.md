@@ -22,13 +22,14 @@ Baseline: the nsxiv(1) man page, checked against nsxiv's source (commit a15c627)
 ```
 +--------------------------------------------------+
 |  +------+  +======+  +------+  +------+          |
-|  | img  |  | img  |  | img *|  |  ..  |          |
+|  | img  |  | img  |  | img *|  |      |          |
 |  +------+  +======+  +------+  +------+          |
 |             selected   marked    loading         |
 +--------------------------------------------------+
 | cat.jxl                                * 1  2/210 |
 +--------------------------------------------------+
 ```
+- Names appear only in the status bar. Images smaller than a cell are not enlarged. Marks are a `*` in a coloured square at the corner.
 - The right side is reserved for the later metadata/histogram panel. It is empty and takes no width until then. Fit modes use the area left over.
 
 ## 2. Status bar
@@ -48,7 +49,7 @@ A number typed first is the *count* `n`. `Esc` clears it. Without a count, `n` i
 | `Ctrl-x` *key* | Send *key* to the key-handler |
 | `g` / `G` | First / last, or image `n` |
 | `r` / `D` | Reload / remove from list (**never** deletes the file) |
-| `Ctrl-h j k l`, `Ctrl-arrows` | Scroll one screen |
+| `Ctrl-h j k l`, `Ctrl-arrows` | Scroll one screen (in thumbnail mode only up and down) |
 | `+` / `-` | Zoom in / out (in thumbnail mode, cell size, up to 1024 px) |
 | `m` / `M` | Toggle mark / apply to range since last mark |
 | `Ctrl-m` / `Ctrl-u` | Invert marks / clear marks |
@@ -57,7 +58,7 @@ A number typed first is the *count* `n`. `Esc` clears it. Without a count, `n` i
 | `Ctrl-[` `Ctrl-]` | Brightness down / up |
 | `(` `)` | Contrast down / up |
 
-**Thumbnail mode:** `h j k l` or arrows move `n` cells; `R` reloads all thumbnails.
+**Thumbnail mode:** `h j k l` or arrows move `n` cells; `R` reloads all thumbnails, and makes those anew whose file changed. The selection always stays on screen. Keys of image mode do nothing here.
 
 **Image mode**
 | Key | Action |
@@ -76,7 +77,7 @@ A number typed first is the *count* `n`. `Esc` clears it. Without a count, `n` i
 | `a` / `A` | Anti-aliasing / checkerboard for transparency |
 | `s` | Slideshow on/off, or start with `n` seconds |
 
-**Added:** `F1` key help; `Esc` cancels count, prefix or help, and otherwise does nothing.
+**Added:** `Esc` cancels count, prefix or help, and otherwise does nothing. `F1` key help is planned for milestone 6.
 
 **Reserved for editing tools** (unbound now; pressing one does nothing):
 `i` info, `I` histogram, `o` overview, `c` crop, `C` resize, `S` save as, `u` undo, `y` copy, `/` filter, `t` sort, `F2` rename, `Delete` trash, `Alt-0..5` rating.
@@ -112,12 +113,12 @@ Typical filter: `find . -name '*.jxl' -print0 | goz -0iot | xargs -0 ...`
 | Status | Flags |
 |---|---|
 | Kept | `-A -a -b -c -f -G -g -H -h -i -N -n -o -p -q -r -S -s -t -v -Z -z -0`, their long forms, `--bar`, `--no-bar`, `--anti-alias`, `--alpha-layer`, `--assume-files`, `--cache-allow`, `--cache-deny`, `--update-cache` |
-| Not built yet | `-c -e -p -t`, `--cache-*`, `--update-cache`, `--config`: exit 2 with a message |
+| Not built yet | `-e`, `--config`: exit 2 with a message |
 | X11 only | `-e/--embed`: on Wayland, exit 2 with a clear message |
 | Partial on Wayland | `-g`: size is used; position is ignored with a warning |
 | Added | `--config FILE`, `--no-animate`, `--siblings[=no]`. No nsxiv flag is dropped |
 
-`-p` also stops goz from writing caches. Scripts still run and may write their own files.
+`-p` also stops goz from reading and writing caches. Scripts still run and may write their own files. `--cache-allow` and `--cache-deny` with a folder that does not exist: exit 1, as in nsxiv. `-c` also works with `-p`.
 
 **Which files are listed:** several files or stdin: exactly those. A directory: its images. One single file: the rest of its folder too, starting at that file. This last rule is off with `-i`, `-o`, `-n`, or `--siblings=no`; `--siblings` turns it on again. Paths from stdin appear as they arrive, before files named on the command line.
 
@@ -170,7 +171,8 @@ The stock example key-handler needs only the clipboard edit, and only on Wayland
 | State | What the user sees |
 |---|---|
 | Loading under 150 ms | Previous image stays, no flicker |
-| Loading longer | Cached thumbnail scaled up if there is one, plus "loading" in the bar |
+| Loading longer | The thumbnail scaled up if it is in memory, plus "loading" in the bar. At once when opened from thumbnail mode |
+| Thumbnail not ready | Grey tile |
 | User moves on | Old load is dropped; keys always respond |
 | Corrupt or unsupported file | Centred file name and short reason; navigation still works; the file stays in the list |
 | Truncated still image | The decoded part where the format allows it, otherwise the corrupt-file state. The bar says "incomplete" when damage is detected; a JPEG damaged mid-file may go unmarked |

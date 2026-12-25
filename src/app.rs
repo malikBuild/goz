@@ -2,6 +2,9 @@
 
 use crate::{
     args::Options,
+    bar::badge,
+    decode::decode,
+    grid::Grid,
     keys::Press,
     list::List,
     loader::{Loaded, Loader, Outcome},
@@ -9,23 +12,27 @@ use crate::{
     render::Look,
     scan::{Found, is_dir, scan},
     slideshow::Slideshow,
-    status::Shown,
+    status::{Shown, report},
     text::{Text, find_font},
+    thumbmode::SIGNS,
+    thumbs::{Thumbs, cache_dir, clean_cache},
     view::View,
     window::Gfx,
 };
 use ab_glyph::FontVec;
 use std::{
+    cell::RefCell,
     error::Error,
     io::{Write, stdin, stdout},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::wayland::ActiveEventLoopExtWayland,
     window::WindowId,
@@ -63,8 +70,8 @@ pub struct App {
     /// Results with a lower id predate a reload.
     pub oldest: u64,
     pub status: Status,
-    /// The current file changed. It is loaded once per batch of events, so that
-    /// held keys do not queue up behind slow uploads.
+    /// The current file or the grid changed. That is acted on once per batch of
+    /// events, so that held keys do not queue up behind slow uploads.
     pub moved: bool,
     /// The list is complete.
     pub listed: bool,
@@ -86,15 +93,59 @@ pub struct App {
     pub ctrl: bool,
     pub press: Option<Press>,
     pub pointer: [f64; 2],
+    /// Thumbnails are shown, not the image.
+    pub in_grid: bool,
+    pub grid: Grid,
+    /// What files get while the right button is held.
+    pub marking: Option<bool>,
+    /// The file clicked last, and when.
+    pub clicked: Option<(usize, Instant)>,
+    /// Part of a row left over from scrolling.
+    pub wheel: f64,
     /// Print the current file if none is marked.
     pub pick: bool,
     error: Option<String>,
 }
 
+/// Makes the thumbnails of all files, without a window.
+fn update_cache(o: &Options, thumbs: &Thumbs) -> Result<ExitCode, Box<dyn Error>> {
+    let files = RefCell::new(Vec::new());
+    scan(o, stdin(), &|found| match found {
+        Found::All(mut more) | Found::More(mut more) => files.borrow_mut().append(&mut more),
+        Found::Warning(warning) => report(o, &warning),
+    });
+    let files = files.into_inner();
+    if files.is_empty() {
+        return Err("no images found".into());
+    }
+    let any = thumbs.update(&files, |problem| report(o, &problem));
+    Ok(u8::from(!any).into())
+}
+
 pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
+    if options.clean_cache {
+        clean_cache()?;
+        if !options.update_cache {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    let dir = cache_dir().filter(|_| !options.private);
+    let thumbs = Thumbs::new(dir, &options)?;
+    if options.update_cache {
+        return update_cache(&options, &thumbs);
+    }
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    let loader = Loader::new(move |loaded| proxy.send_event(Event::Loaded(loaded)).is_ok());
+    let thumbs = Arc::new(thumbs);
+    let mut grid = Grid::default();
+    grid.arrange([1.0; 2], 1.0, 0, 0);
+    let loader = Loader::new(
+        move |(path, side), runner| match side {
+            0 => decode(path, runner),
+            _ => thumbs.get(path, *side, runner).map(|(p, _)| p),
+        },
+        move |loaded| proxy.send_event(Event::Loaded(loaded)).is_ok(),
+    );
 
     let proxy = event_loop.create_proxy();
     let text = Text::new(move |c| {
@@ -110,8 +161,8 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         list: List::new(first.cloned().into_iter().collect()),
         loader,
         oldest: 0,
-        status: Status::Waiting(Instant::now() + PATIENCE),
-        moved: false,
+        status: Status::Loading,
+        moved: true,
         listed: false,
         opened: false,
         gfx: None,
@@ -133,11 +184,19 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         ctrl: false,
         press: None,
         pointer: [0.0; 2],
+        in_grid: options.thumbnails,
+        grid,
+        marking: None,
+        clicked: None,
+        wheel: 0.0,
         pick: false,
         error: None,
         options: options.clone(),
     };
-    app.load();
+    if !app.in_grid {
+        app.status = Status::Waiting(Instant::now() + PATIENCE);
+        app.load();
+    }
     let proxy = event_loop.create_proxy();
     thread::spawn(move || {
         // Sending fails only if the window has already closed.
@@ -170,25 +229,54 @@ impl App {
             }
             return;
         };
-        if let Some(outcome) = self.loader.get(&path) {
+        self.list.view();
+        if let Some(outcome) = self.loader.get(&path, 0) {
             return self.show(outcome);
         }
-        self.loader.want(Some(path), self.list.neighbours());
+        self.preload(Some(path));
         self.slideshow.loading();
-        // Skipping quickly through files must not postpone "loading".
-        if !self.waiting() {
-            self.status = Status::Waiting(Instant::now() + PATIENCE);
+        match self.status {
+            Status::Loading => return self.blank(),
+            // Skipping quickly through files must not postpone "loading".
+            Status::Waiting(_) => {}
+            _ => self.status = Status::Waiting(Instant::now() + PATIENCE),
         }
         self.refresh();
     }
 
-    /// Takes the image away until there is another to show.
+    /// Has the files around the current one loaded, after an urgent one.
+    fn preload(&self, urgent: Option<PathBuf>) {
+        let near = self.list.neighbours().into_iter().map(|path| (path, 0));
+        self.loader
+            .want(urgent.map(|path| (path, 0)), near.collect());
+    }
+
+    /// Takes the image away until there is another to show. A thumbnail, if
+    /// there is one in memory, fills in for it.
     fn blank(&mut self) {
         self.status = Status::Loading;
+        let thumb = self.list.current().and_then(|path| self.thumb(path));
         if let Some(gfx) = &mut self.gfx {
             gfx.renderer.clear();
+            if let Some(Ok(thumb)) = thumb
+                && gfx.renderer.upload(&thumb.frames[0].image).is_ok()
+            {
+                self.fit(thumb.size);
+            }
         }
         self.refresh();
+    }
+
+    /// Places an image of this size in the window.
+    fn fit(&mut self, (w, h): (u32, u32)) {
+        let img = [w, h].map(f64::from);
+        match &mut self.view {
+            Some(view) => view.set_image(img),
+            None => {
+                let (fit, zoom) = (self.options.fit, self.options.zoom);
+                self.view = Some(View::new(self.area(), img, fit, zoom));
+            }
+        }
     }
 
     pub fn waiting(&self) -> bool {
@@ -204,25 +292,16 @@ impl App {
     }
 
     fn show(&mut self, outcome: Outcome) {
-        let area = self.area();
+        self.preload(None);
         let Some(gfx) = &mut self.gfx else { return };
         self.moved = false;
-        self.loader.want(None, self.list.neighbours());
         let result = outcome.and_then(|picture| {
             gfx.renderer.upload(&picture.frames[0].image)?;
             Ok(picture)
         });
         match result {
             Ok(picture) => {
-                let (w, h) = picture.frames[0].image.dimensions();
-                let img = [w, h].map(f64::from);
-                match &mut self.view {
-                    Some(view) => view.set_image(img),
-                    view => {
-                        let (fit, zoom) = (self.options.fit, self.options.zoom);
-                        *view = Some(View::new(area, img, fit, zoom));
-                    }
-                }
+                self.fit(picture.size);
                 let incomplete = picture.incomplete;
                 self.status = Status::Ready { incomplete };
                 self.opened = true;
@@ -254,13 +333,14 @@ impl App {
         }
         self.player = None;
         let path = self.list.current().unwrap_or(Path::new(""));
-        self.report(&format!("{}: {error}", path.display()));
+        report(&self.options, &format!("{}: {error}", path.display()));
         self.status = Status::Broken(error);
     }
 
     /// Shows the next frame of an animation, if it is time.
     fn animate(&mut self) {
-        let (Some(gfx), Some(player), true) = (&mut self.gfx, &mut self.player, self.drawn) else {
+        let ready = self.drawn && !self.in_grid;
+        let (Some(gfx), Some(player), true) = (&mut self.gfx, &mut self.player, ready) else {
             return;
         };
         let state = |p: &Player| (p.position(), p.playing(), p.broken);
@@ -291,10 +371,13 @@ impl App {
             self.list.start_at(start);
             self.options.start = None;
             self.moved = true;
+        } else if self.in_grid {
+            self.status = Status::Loading;
+            self.moved = true;
         } else if !started {
             self.moved = self.list.current().is_some();
         } else if !self.waiting() {
-            self.loader.want(None, self.list.neighbours());
+            self.preload(None);
             self.refresh();
         }
     }
@@ -303,8 +386,10 @@ impl App {
         // On Wayland, drawing is what makes the window appear.
         if let (true, Some(gfx)) = (self.visible, &self.gfx) {
             let broken = matches!(self.status, Status::Broken(_));
+            let view = self.view.as_ref().filter(|_| !self.in_grid);
+            let cells = self.cells();
             gfx.renderer
-                .draw(gfx.size(), self.view.as_ref(), &self.look, broken);
+                .draw(gfx.size(), view, &cells, &self.look, broken);
             gfx.present()?;
         }
         Ok(())
@@ -318,7 +403,12 @@ impl ApplicationHandler<Event> for App {
                 self.warn("Wayland does not let windows choose their place".into());
             }
             match Gfx::new(event_loop, &self.options) {
-                Ok(gfx) => self.gfx = Some(gfx),
+                Ok(mut gfx) => {
+                    let signs = SIGNS.map(|(sign, color)| badge(&mut self.text, sign, color));
+                    let signs = signs.iter().map(|image| gfx.renderer.small(image));
+                    gfx.renderer.signs = signs.filter_map(Result::ok).collect();
+                    self.gfx = Some(gfx);
+                }
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
@@ -353,8 +443,18 @@ impl ApplicationHandler<Event> for App {
             }
             // The next frame is taken before going to sleep.
             Event::Decoded => {}
+            Event::Loaded(l) if self.in_grid => {
+                self.show_thumb(&l.key.0);
+                match l.outcome {
+                    Ok(_) => self.opened = true,
+                    // This may be a reason to stop.
+                    Err(e) if self.list.len() == 1 => self.fail(e),
+                    Err(_) => {}
+                }
+            }
             Event::Loaded(l) => {
-                if self.waiting() && l.id >= self.oldest && self.list.current() == Some(&l.path) {
+                let current = l.key.1 == 0 && self.list.current() == Some(&l.key.0);
+                if self.waiting() && l.id >= self.oldest && current {
                     self.show(l.outcome);
                 }
             }
@@ -388,18 +488,11 @@ impl ApplicationHandler<Event> for App {
                 ..
             } => self.key(event_loop, &logical_key),
             WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
+                state: ElementState::Pressed,
+                button,
                 ..
-            } => match state {
-                ElementState::Pressed => {
-                    self.press = Some(Press {
-                        at: self.pointer,
-                        dragged: false,
-                    });
-                }
-                ElementState::Released => self.released(),
-            },
+            } => self.pressed(button),
+            WindowEvent::MouseInput { button, .. } => self.released(button),
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position.into()),
             WindowEvent::MouseWheel { delta, .. } => {
                 let steps = match delta {
@@ -407,7 +500,9 @@ impl ApplicationHandler<Event> for App {
                     // Touchpads report pixels.
                     MouseScrollDelta::PixelDelta(p) => p.y / 50.0,
                 };
-                if let Some(view) = &mut self.view {
+                if self.in_grid {
+                    self.grid_wheel(steps);
+                } else if let Some(view) = &mut self.view {
                     view.zoom_step(steps, self.pointer);
                     self.refresh();
                 }
@@ -435,8 +530,12 @@ impl ApplicationHandler<Event> for App {
             return event_loop.exit();
         }
         if std::mem::take(&mut self.moved) {
-            self.player = None;
-            self.load();
+            if self.in_grid {
+                self.arrange();
+            } else {
+                self.player = None;
+                self.load();
+            }
         }
         self.animate();
         // A bad file is fatal only if there is no other to move on to.
@@ -451,7 +550,7 @@ impl ApplicationHandler<Event> for App {
             }
             self.blank();
         }
-        let player = self.player.as_ref().filter(|_| self.drawn);
+        let player = self.player.as_ref().filter(|_| self.drawn && !self.in_grid);
         let due = [
             player.and_then(Player::deadline),
             self.slideshow.due,

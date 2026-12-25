@@ -3,6 +3,7 @@ mod args;
 mod bar;
 mod color;
 mod decode;
+mod grid;
 mod jxl;
 mod keys;
 mod list;
@@ -14,6 +15,8 @@ mod scan;
 mod slideshow;
 mod status;
 mod text;
+mod thumbmode;
+mod thumbs;
 mod view;
 mod window;
 

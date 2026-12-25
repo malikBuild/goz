@@ -9,7 +9,7 @@ use std::{
 };
 
 pub const USAGE: &str = "\
-usage: goz [-abfHhioqrvZ0] [-A FPS] [-G GAMMA] [-g GEOMETRY] [-N NAME] [-n NUM]
+usage: goz [-abcfHhiopqrtvZ0] [-A FPS] [-G GAMMA] [-g GEOMETRY] [-N NAME] [-n NUM]
            [-S DELAY] [-s MODE] [-z ZOOM] FILE|DIRECTORY...
 Files:   -i or '-' read paths from stdin    -r  search folders recursively
          -o  print marked paths at exit     -H  include hidden files
@@ -19,6 +19,11 @@ Window:  -f  fullscreen   -b, --no-bar, --bar   -g WxH+X+Y   -N  app id
 View:    -s d|f|F|w|h  fit down, fit, fill, width, height
          -Z  100%   -z PERCENT   -G  gamma, -32 to 32
          --anti-alias[=no], --alpha-layer[=no]
+Thumbs:  -t, --thumbnail[=no]  start with them   -p  keep none on disk
+         -c  delete those of missing files, and exit
+         --update-cache  make those of all files, and exit
+         --cache-allow, --cache-deny DIR:*DIR...  only or never keep those
+             of files in a folder; '*' includes the folders inside it
 Playing: -S SECONDS  slideshow   -A  frames per second   -a, --no-animate
 Other:   -q  quiet   -h  help   -v  version
 ";
@@ -50,6 +55,14 @@ pub struct Options {
     pub geometry: Geometry,
     pub name: String,
     pub quiet: bool,
+    pub thumbnails: bool,
+    /// Leave no thumbnails on disk.
+    pub private: bool,
+    pub clean_cache: bool,
+    pub update_cache: bool,
+    /// Folders to keep thumbnails of, or not to, separated by colons.
+    pub cache_rules: Vec<u8>,
+    pub cache_deny: bool,
 }
 
 /// Size, and distance from the left and top, or from the right and bottom.
@@ -82,7 +95,10 @@ const FLAGS: &[(&str, u8, Value)] = &[
     ("anti-alias", 0, Optional),
     ("assume-files", 0, Never),
     ("bar", 0, Never),
+    ("cache-allow", 0, Required),
+    ("cache-deny", 0, Required),
     ("class", 0, Required),
+    ("clean-cache", b'c', Never),
     ("framerate", b'A', Required),
     ("fullscreen", b'f', Never),
     ("gamma", b'G', Required),
@@ -93,6 +109,7 @@ const FLAGS: &[(&str, u8, Value)] = &[
     ("no-animate", 0, Never),
     ("no-bar", b'b', Never),
     ("null", b'0', Never),
+    ("private", b'p', Never),
     ("quiet", b'q', Never),
     ("recursive", b'r', Never),
     ("scale-mode", b's', Required),
@@ -101,18 +118,14 @@ const FLAGS: &[(&str, u8, Value)] = &[
     ("start-at", b'n', Required),
     ("stdin", b'i', Never),
     ("stdout", b'o', Never),
+    ("thumbnail", b't', Optional),
+    ("update-cache", 0, Never),
     ("version", b'v', Never),
     ("zoom", b'z', Required),
     ("zoom-100", b'Z', Never),
     // Not supported yet.
-    ("cache-allow", 0, Required),
-    ("cache-deny", 0, Required),
-    ("clean-cache", b'c', Never),
     ("config", 0, Required),
     ("embed", b'e', Required),
-    ("private", b'p', Never),
-    ("thumbnail", b't', Optional),
-    ("update-cache", 0, Never),
 ];
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, Stop> {
@@ -169,7 +182,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, Stop> 
     // These name exactly the files that are wanted.
     let exact = o.stdin || o.stdout || o.start.is_some();
     o.siblings = siblings.unwrap_or(!exact);
-    if o.files.is_empty() && !o.stdin {
+    let only_clean = o.clean_cache && !o.update_cache;
+    if o.files.is_empty() && !o.stdin && !only_clean {
         return Err((1, USAGE.into()));
     }
     Ok(o)
@@ -201,6 +215,11 @@ fn apply(
         "anti-alias" => o.anti_alias = on,
         "assume-files" => o.assume_files = true,
         "bar" => o.bar = true,
+        "cache-allow" | "cache-deny" => {
+            o.cache_deny = name == "cache-deny";
+            o.cache_rules = value.clone().unwrap_or_default();
+        }
+        "clean-cache" => o.clean_cache = true,
         "class" | "name" => o.name = text.into(),
         "framerate" => {
             let fps: u32 = text.parse().map_err(|_| invalid())?;
@@ -215,6 +234,7 @@ fn apply(
         "no-animate" => o.animate = false,
         "no-bar" => o.bar = false,
         "null" => o.null = true,
+        "private" => o.private = true,
         "quiet" => o.quiet = true,
         "recursive" => o.recursive = true,
         "scale-mode" => {
@@ -241,6 +261,8 @@ fn apply(
         }
         "stdin" => o.stdin = true,
         "stdout" => o.stdout = true,
+        "thumbnail" => o.thumbnails = on,
+        "update-cache" => o.update_cache = true,
         "version" => return Err((0, concat!("goz ", env!("CARGO_PKG_VERSION"), "\n").into())),
         "zoom" => {
             let percent: u32 = text.parse().map_err(|_| invalid())?;
@@ -325,6 +347,16 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_flags() {
+        assert!(ok("-0iot").thumbnails && !ok("-t --thumbnail=no a").thumbnails);
+        assert!(ok("-c").clean_cache && ok("-cp --update-cache a").update_cache);
+        assert_eq!(try_parse("-c --update-cache").unwrap_err().0, 1);
+        let o = ok("--cache-allow x --cache-deny=*/y:z a");
+        assert_eq!((o.cache_deny, &*o.cache_rules), (true, &b"*/y:z"[..]));
+        assert!(!ok("--cache-deny x --cache-allow y a").cache_deny);
+    }
+
+    #[test]
     fn siblings_only_for_plain_use() {
         assert!(ok("a").siblings);
         for line in ["-o a", "-i a", "-", "-n 1 a", "--siblings=no a"] {
@@ -364,8 +396,7 @@ mod tests {
         ] {
             assert_eq!(try_parse(line).unwrap_err().0, code, "{line}");
         }
-        for line in "-0iot|-c|-p a|-e 5 a|--cache-allow=x a|--update-cache|--config f a".split('|')
-        {
+        for line in "-e 5 a|--config f a".split('|') {
             let (code, text) = try_parse(line).unwrap_err();
             assert!(code == 2 && text.contains("not supported yet"), "{line}");
         }

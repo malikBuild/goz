@@ -6,6 +6,7 @@ use crate::{
 };
 use std::time::Instant;
 use winit::{
+    event::MouseButton,
     event_loop::ActiveEventLoop,
     keyboard::{Key, NamedKey},
     window::Fullscreen,
@@ -40,6 +41,7 @@ impl App {
             Key::Named(NamedKey::Space) => "n",
             Key::Named(NamedKey::Backspace) => "p",
             Key::Named(NamedKey::Escape) => "",
+            Key::Named(NamedKey::Enter) => "\r",
             Key::Character(c) => c.as_str(),
             // Modifier presses are keys too, and must not use up the count.
             _ => return,
@@ -51,10 +53,13 @@ impl App {
                 self.pick = true;
                 event_loop.exit();
             }
+            (false, "\r") => self.switch(),
             _ => {
-                let _ = self.browse(key, count)
+                let _ = self.in_grid && self.grid_key(key, count)
+                    || self.browse(key, count)
                     || self.mark(key)
                     || self.change_look(key, count)
+                    || self.in_grid
                     || self.play(key, count)
                     || self.move_view(key, count.map(f64::from));
             }
@@ -82,10 +87,9 @@ impl App {
                 self.moved = true;
             }
             (false, "r") => {
-                if let Some(path) = self.list.current() {
-                    self.oldest = self.loader.forget(path);
-                    self.moved = true;
-                }
+                let path = self.list.current();
+                self.oldest = self.loader.forget(|key| Some(&*key.0) == path);
+                self.moved = true;
             }
             _ => return false,
         }
@@ -117,6 +121,13 @@ impl App {
             (false, ")") => self.tone(2, steps),
             (false, "a") => self.look.anti_alias ^= true,
             (false, "A") => self.look.checkerboard ^= true,
+            (false, "f") => {
+                if let Some(gfx) = &self.gfx {
+                    let full = gfx.window.fullscreen().is_none();
+                    let full = full.then_some(Fullscreen::Borderless(None));
+                    gfx.window.set_fullscreen(full);
+                }
+            }
             (false, "b") => {
                 self.show_bar ^= true;
                 self.resized();
@@ -152,13 +163,6 @@ impl App {
     }
 
     fn move_view(&mut self, key: &str, count: Option<f64>) -> bool {
-        let Some(gfx) = &self.gfx else { return false };
-        if (self.ctrl, key) == (false, "f") {
-            let full = gfx.window.fullscreen().is_none();
-            gfx.window
-                .set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
-            return true;
-        }
         let Some(view) = &mut self.view else {
             return false;
         };
@@ -203,6 +207,9 @@ impl App {
 
     pub fn pointer_moved(&mut self, to: [f64; 2]) {
         self.pointer = to;
+        if self.marking.is_some() {
+            self.grid_mark();
+        }
         let Some(press) = &mut self.press else { return };
         let [dx, dy] = [0, 1].map(|i| to[i] - press.at[i]);
         press.dragged |= dx.hypot(dy) >= CLICK;
@@ -215,8 +222,27 @@ impl App {
         }
     }
 
+    pub fn pressed(&mut self, button: MouseButton) {
+        match (self.in_grid, button) {
+            (false, MouseButton::Left) => {
+                self.press = Some(Press {
+                    at: self.pointer,
+                    dragged: false,
+                });
+            }
+            (false, MouseButton::Right) => self.switch(),
+            (true, MouseButton::Left) => self.grid_click(),
+            (true, MouseButton::Right) => self.grid_mark(),
+            _ => {}
+        }
+    }
+
     /// A click on the right third goes forward, on the left third back.
-    pub fn released(&mut self) {
+    pub fn released(&mut self, button: MouseButton) {
+        if button != MouseButton::Left {
+            self.marking = None;
+            return;
+        }
         let click = self.press.take().is_some_and(|p| !p.dragged) && !self.ctrl;
         if let (true, Some(gfx)) = (click, &self.gfx) {
             let x = self.pointer[0] / gfx.size()[0];

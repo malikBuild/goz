@@ -4,7 +4,9 @@ A small, keyboard-driven image viewer in Rust, for Wayland and X11. The command 
 
 <img src="docs/screenshots/image.png" width="49%" alt="An image open in göz"> <img src="docs/screenshots/transparency.png" width="49%" alt="A transparent image over a checkerboard">
 
-**Status:** early. It browses images with zoom and pan, plays animations and slideshows, marks files and works in pipes. Thumbnails and scripts are planned.
+<img src="docs/screenshots/thumbnails.png" width="60%" alt="Thumbnails, one selected and one marked with a star">
+
+**Status:** early. It browses images with zoom and pan, plays animations and slideshows, marks files, works in pipes and shows thumbnails. Scripts are planned.
 
 **Formats:** JPEG XL, PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, QOI, TGA, PNM, Radiance HDR and farbfeld. Animated JPEG XL, GIF, WebP and PNG files play. HDR is shown as standard range.
 
@@ -27,12 +29,15 @@ To pick files, mark them with `m` and quit. `-i` reads paths from stdin, `-o` pr
 find . -name '*.jpg' -print0 | goz -0io | xargs -0 -r cp -t picked/
 ```
 
+Thumbnails are kept in `~/.cache/goz` (or `$XDG_CACHE_HOME/goz`), readable only by you. `-p` keeps none, `--cache-deny` and `--cache-allow` choose by folder, `--update-cache` makes them in advance, and `-c` deletes those of missing files.
+
 ## Keys
 
 These follow nsxiv. Type a number first to give a count, such as `200=` for 200%.
 
 | Key | Action |
 |---|---|
+| `Return`, right click | Thumbnails; there, `Return` or a double click opens a file |
 | `n` `Space`, click on the right | Next image |
 | `p` `Backspace`, click on the left | Previous image |
 | `]` / `[` | 10 images forward / back |
@@ -55,6 +60,8 @@ These follow nsxiv. Type a number first to give a count, such as `200=` for 200%
 | `Ctrl-n` / `Ctrl-p` | Next / previous frame, and pause |
 | `b` / `f` | Status bar / fullscreen |
 | `q` / `Q` | Quit / quit, and with `-o` print the current file if none is marked |
+
+Among thumbnails, `h` `j` `k` `l` or the arrows select, `Ctrl` with them scrolls a screen up or down, `+` and `-` change the size, `R` reloads all, and the right button marks.
 
 ## Versions
 

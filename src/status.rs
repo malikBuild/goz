@@ -2,6 +2,7 @@
 
 use crate::{
     app::{App, Status},
+    args::Options,
     bar::{self, Bar},
 };
 use std::{
@@ -30,16 +31,16 @@ impl Shown {
     }
 }
 
-impl App {
-    pub fn report(&self, problem: &str) {
-        if !self.options.quiet {
-            // `eprintln` would panic if nobody reads it any more.
-            let _ = writeln!(stderr(), "goz: {problem}");
-        }
+pub fn report(o: &Options, problem: &str) {
+    if !o.quiet {
+        // `eprintln` would panic if nobody reads it any more.
+        let _ = writeln!(stderr(), "goz: {problem}");
     }
+}
 
+impl App {
     pub fn warn(&mut self, warning: String) {
-        self.report(&warning);
+        report(&self.options, &warning);
         self.notice = Some((warning, Instant::now() + NOTICE));
         self.refresh();
     }
@@ -62,6 +63,7 @@ impl App {
         if let Some(view) = &mut self.view {
             view.resize(area);
         }
+        self.moved |= self.in_grid;
         self.refresh();
     }
 
@@ -119,6 +121,8 @@ impl App {
     fn left(&self, path: &Path) -> String {
         let mut left = path.to_string_lossy().into_owned();
         match (&self.status, &self.view) {
+            _ if self.list.len() == 0 => left += "waiting for file names",
+            _ if self.in_grid => {}
             (Status::Ready { incomplete }, Some(view)) => {
                 left += &format!("   {}x{}", view.img[0], view.img[1]);
                 if *incomplete || self.player.as_ref().is_some_and(|p| p.broken) {
@@ -126,7 +130,6 @@ impl App {
                 }
             }
             (Status::Broken(_), _) => {}
-            _ if self.list.len() == 0 => left += "waiting for file names",
             _ => left += "   loading",
         }
         left
@@ -137,7 +140,7 @@ impl App {
         if let Some(count) = self.count {
             parts.push(count.to_string());
         }
-        if self.slideshow.on {
+        if self.slideshow.on && !self.in_grid {
             parts.push(format!("{}s", self.slideshow.delay.as_secs_f32()));
         }
         for (name, value) in ["G", "B", "C"].iter().zip(self.look.tone) {

@@ -6,9 +6,10 @@ use crate::{
 };
 use glow::HasContext;
 use image::RgbaImage;
+use std::{collections::HashMap, path::PathBuf, rc::Rc};
 
 const TILE: u32 = 4096;
-const BACKGROUND: [u8; 3] = [26; 3];
+pub const BACKGROUND: [u8; 3] = [26; 3];
 
 const VERTEX: &str = "
 uniform vec4 rect; // x, y, width, height in clip space
@@ -38,8 +39,21 @@ void main() {
     color = vec4(mix(behind, rgb, pixel.a), 1.0);
 }";
 
+/// Freed when dropped, which must be while the context is current.
+pub struct Texture {
+    gl: Rc<glow::Context>,
+    id: glow::Texture,
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        // SAFETY: the context is current and owns the texture.
+        unsafe { self.gl.delete_texture(self.id) };
+    }
+}
+
 struct Tile {
-    texture: glow::Texture,
+    texture: Texture,
     /// Area of the image held by the texture: x, y, width, height. Includes a
     /// border from its neighbours, which hides seams.
     held: [u32; 4],
@@ -72,15 +86,25 @@ impl Look {
 }
 
 /// An image drawn over everything, pixel for pixel.
-type Overlay = Option<(glow::Texture, [f64; 2])>;
+type Overlay = Option<(Texture, [f64; 2])>;
+
+/// The size is that of the whole image. `None` for one that cannot be shown.
+pub type Thumb = Option<(Texture, (u32, u32))>;
+
+/// Fills a rectangle: x, y, width, height.
+pub type Shape<'a> = ([f64; 4], &'a Texture);
 
 pub struct Renderer {
-    gl: glow::Context,
+    gl: Rc<glow::Context>,
     program: glow::Program,
     tiles: Vec<Tile>,
     size: (u32, u32),
     bar: Overlay,
     message: Overlay,
+    /// What the grid has on screen.
+    pub thumbs: HashMap<PathBuf, Thumb>,
+    /// See `thumbmode::SIGNS`.
+    pub signs: Vec<Texture>,
 }
 
 /// Splits a length into (start, length) pieces of at most `max`.
@@ -119,21 +143,20 @@ impl Renderer {
             gl.use_program(Some(program));
             gl.bind_vertex_array(Some(gl.create_vertex_array()?));
             Ok(Renderer {
-                gl,
+                gl: Rc::new(gl),
                 program,
                 tiles: Vec::new(),
                 size: (0, 0),
                 bar: None,
                 message: None,
+                thumbs: HashMap::new(),
+                signs: Vec::new(),
             })
         }
     }
 
     pub fn clear(&mut self) {
-        for tile in self.tiles.drain(..) {
-            // SAFETY: the context is current and owns the texture.
-            unsafe { self.gl.delete_texture(tile.texture) };
-        }
+        self.tiles.clear();
     }
 
     /// Replaces the image. One of the same size reuses the textures.
@@ -149,7 +172,7 @@ impl Renderer {
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, image.width() as i32);
             for tile in &self.tiles {
                 let [x, y, w, h] = tile.held.map(|v| v as i32);
-                gl.bind_texture(glow::TEXTURE_2D, Some(tile.texture));
+                gl.bind_texture(glow::TEXTURE_2D, Some(tile.texture.id));
                 gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, x);
                 gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, y);
                 gl.tex_sub_image_2d(
@@ -216,7 +239,7 @@ impl Renderer {
         }
     }
 
-    fn texture(&self, w: u32, h: u32, pixels: Option<&[u8]>) -> Result<glow::Texture, String> {
+    fn texture(&self, w: u32, h: u32, pixels: Option<&[u8]>) -> Result<Texture, String> {
         let gl = &self.gl;
         // SAFETY: the context is current. `pixels` is a whole RGBA image.
         unsafe {
@@ -243,25 +266,30 @@ impl Renderer {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(pixels),
             );
-            Ok(texture)
+            let gl = gl.clone();
+            Ok(Texture { gl, id: texture })
         }
+    }
+
+    /// Holds an image to be drawn small.
+    pub fn small(&self, image: &RgbaImage) -> Result<Texture, String> {
+        let texture = self.texture(image.width(), image.height(), Some(image.as_raw()))?;
+        // SAFETY: the context is current, and the new texture is bound.
+        unsafe { self.gl.generate_mipmap(glow::TEXTURE_2D) };
+        Ok(texture)
     }
 
     /// Shows an image along the bottom edge.
     pub fn set_bar(&mut self, image: Option<RgbaImage>) {
-        self.bar = self.overlay(self.bar, image);
+        self.bar = self.overlay(image);
     }
 
     /// Shows an image in the middle, in place of a picture.
     pub fn set_message(&mut self, image: Option<RgbaImage>) {
-        self.message = self.overlay(self.message, image);
+        self.message = self.overlay(image);
     }
 
-    fn overlay(&self, old: Overlay, image: Option<RgbaImage>) -> Overlay {
-        if let Some((texture, _)) = old {
-            // SAFETY: the context is current, and the caller drops `old`.
-            unsafe { self.gl.delete_texture(texture) };
-        }
+    fn overlay(&self, image: Option<RgbaImage>) -> Overlay {
         let image = image?;
         let (w, h) = image.dimensions();
         let texture = self.texture(w, h, Some(image.as_raw())).ok()?;
@@ -269,7 +297,14 @@ impl Renderer {
     }
 
     /// Fills a window of the given size. The view may leave room at its bottom.
-    pub fn draw(&self, [w, h]: [f64; 2], view: Option<&View>, look: &Look, broken: bool) {
+    pub fn draw(
+        &self,
+        [w, h]: [f64; 2],
+        view: Option<&View>,
+        shapes: &[Shape],
+        look: &Look,
+        broken: bool,
+    ) {
         let gl = &self.gl;
         let ground = if broken { BROKEN } else { BACKGROUND };
         let [r, g, b] = ground.map(|v| f32::from(v) / 255.0);
@@ -287,7 +322,7 @@ impl Renderer {
             gl.uniform_3_f32_slice(uniform("tone").as_ref(), &look.tone());
         }
         let (rect, crop, turn) = (uniform("rect"), uniform("crop"), uniform("turn"));
-        let quad = |texture, [x, y, tw, th]: [f64; 4], part: &[f32; 4], by: &Turn, smooth| {
+        let quad = |tex: &Texture, [x, y, tw, th]: [f64; 4], part: &[f32; 4], by: &Turn, smooth| {
             if x >= w || y >= h || x + tw <= 0.0 || y + th <= 0.0 {
                 return;
             }
@@ -298,7 +333,7 @@ impl Renderer {
             let [[a, b], [c, d]] = by.map(|row| row.map(|v| v as f32));
             // SAFETY: the context is current and owns every object used here.
             unsafe {
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex.id));
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, small as i32);
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, large as i32);
                 gl.uniform_4_f32(
@@ -316,6 +351,7 @@ impl Renderer {
         if let Some(view) = view {
             // Whole pixels keep a 100% image sharp.
             let [px, py] = view.pos.map(f64::round);
+            let smooth = look.anti_alias;
             let size = [self.size.0, self.size.1].map(f64::from);
             for tile in &self.tiles {
                 let [x, y, tw, th] = tile.area.map(f64::from);
@@ -332,19 +368,22 @@ impl Renderer {
                 // Very long, thin images would otherwise fall between pixels.
                 let [tw, th] = [0, 1].map(|i| (end[i] - start[i]).max(1.0));
                 let place = [px + start[0], py + start[1], tw, th];
-                quad(tile.texture, place, &tile.crop, &view.turn, look.anti_alias);
+                quad(&tile.texture, place, &tile.crop, &view.turn, smooth);
             }
+        }
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        for (place, texture) in shapes {
+            quad(texture, *place, &whole, &UPRIGHT, true);
         }
         // SAFETY: the context is current.
         unsafe { gl.uniform_3_f32(uniform("tone").as_ref(), 1.0, 0.0, 1.0) };
-        let whole = [0.0, 0.0, 1.0, 1.0];
-        let bar = self.bar.map_or(0.0, |(_, size)| size[1]);
-        if let Some((texture, [mw, mh])) = self.message {
+        let bar = self.bar.as_ref().map_or(0.0, |(_, size)| size[1]);
+        if let Some((texture, [mw, mh])) = &self.message {
             let y = ((h - bar - mh) / 2.0).round();
-            quad(texture, [0.0, y, mw, mh], &whole, &UPRIGHT, false);
+            quad(texture, [0.0, y, *mw, *mh], &whole, &UPRIGHT, false);
         }
-        if let Some((texture, [bw, bh])) = self.bar {
-            quad(texture, [0.0, h - bh, bw, bh], &whole, &UPRIGHT, false);
+        if let Some((texture, [bw, bh])) = &self.bar {
+            quad(texture, [0.0, h - bh, *bw, *bh], &whole, &UPRIGHT, false);
         }
     }
 }
