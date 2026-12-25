@@ -1,9 +1,10 @@
 [package]
 name = "goz"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.88"
 description = "göz: a small, keyboard-driven image viewer"
+license = "GPL-3.0-only"
 
 [dependencies]
 ab_glyph = { version = "0.2.33", default-features = false, features = ["std"] }

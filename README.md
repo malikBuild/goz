@@ -127,10 +127,14 @@ That is 114 crates in total on Linux, including build tools. See the full tree w
 
 ## Versions
 
-Each milestone is `0.N.0`; the finished first version will be `1.0.0`. When CI passes on `main`, it tags a new version from `Cargo.toml`. Major versions also get a Linux x86_64 release (glibc 2.35 or newer). Build any other tag with `gh workflow run release.yml -f tag=v0.3.0`.
+Each milestone is `0.N.0`; the finished first version will be `1.0.0`. When CI passes on `main`, it tags a new version from `Cargo.toml`. Major versions also get a Linux x86_64 release (glibc 2.35 or newer). Build any other tag, from v0.6.1 on, with `gh workflow run release.yml -f tag=v0.6.1`.
 
 ## Design
 
-The bundled font is a subset of Noto Sans, under the [SIL Open Font License](assets/OFL.txt).
-
 [Architecture](docs/architecture.md) · [Keys, scripts and behaviour](docs/ux.md)
+
+## Licence
+
+Copyright (C) 2026 malikBuild. göz is free software under the [GNU General Public License, version 3](LICENSE) (GPL-3.0).
+
+The bundled font, a subset of Noto Sans, and the sample files keep their own licences: [assets/OFL.txt](assets/OFL.txt) and [testdata/LICENSE](testdata/LICENSE).
