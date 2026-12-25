@@ -63,6 +63,28 @@ These follow nsxiv. Type a number first to give a count, such as `200=` for 200%
 
 Among thumbnails, `h` `j` `k` `l` or the arrows select, `Ctrl` with them scrolls a screen up or down, `+` and `-` change the size, `R` reloads all, and the right button marks.
 
+## Dependencies
+
+göz uses eight libraries directly. The number is how many more each one brings in; many are shared.
+
+```mermaid
+graph LR
+  goz([goz])
+  goz --> winit["winit +58<br/>window and input"]
+  goz --> gw["glutin-winit<br/>joins the two"]
+  goz --> glutin["glutin +12<br/>OpenGL setup"]
+  goz --> glow["glow +0<br/>OpenGL drawing"]
+  goz --> image["image +32<br/>most formats"]
+  goz --> jxl["jxl +14<br/>JPEG XL"]
+  goz --> moxcms["moxcms +2<br/>colour profiles"]
+  goz --> ab["ab_glyph +3<br/>text"]
+  gw --> winit
+  gw --> glutin
+  image --> moxcms
+```
+
+That is 112 crates in total on Linux, including build tools (0.5.0). See the full tree with `cargo tree -e normal,build`.
+
 ## Versions
 
 Each milestone is `0.N.0`; the finished first version will be `1.0.0`. When CI passes on `main`, it tags a new version from `Cargo.toml`. Major versions also get a Linux x86_64 release (glibc 2.35 or newer). Build any other tag with `gh workflow run release.yml -f tag=v0.3.0`.
