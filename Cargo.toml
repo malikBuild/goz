@@ -1,11 +1,12 @@
 [package]
 name = "goz"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "göz: a small, keyboard-driven image viewer"
 
 [dependencies]
+ab_glyph = { version = "0.2.33", default-features = false, features = ["std"] }
 glow = "0.17"
 glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx", "wayland", "x11"] }
 glutin-winit = { version = "0.5", default-features = false, features = ["egl", "glx", "wayland", "x11"] }

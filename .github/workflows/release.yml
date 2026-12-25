@@ -51,7 +51,7 @@ jobs:
           shopt -s nullglob
           name="goz-$TAG-x86_64-linux"
           mkdir "$name"
-          cp target/release/goz README.md LICENSE* COPYING* "$name"
+          cp target/release/goz README.md assets/OFL.txt LICENSE* COPYING* "$name"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: Publish

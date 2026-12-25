@@ -1,33 +1,41 @@
 //! Draws one image as textured quads.
 
-use crate::view::View;
+use crate::{
+    bar::BROKEN,
+    view::{Turn, UPRIGHT, View},
+};
 use glow::HasContext;
 use image::RgbaImage;
 
 const TILE: u32 = 4096;
-const BACKGROUND: [f32; 3] = [0.1; 3];
-/// Shown in place of a file that cannot be opened.
-const BROKEN: [f32; 3] = [0.25, 0.05, 0.05];
+const BACKGROUND: [u8; 3] = [26; 3];
 
 const VERTEX: &str = "
 uniform vec4 rect; // x, y, width, height in clip space
 uniform vec4 crop; // the same in texture space
+uniform mat2 turn; // from offsets on screen to offsets in the texture
 out vec2 uv;
 void main() {
     vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
-    uv = crop.xy + corner * crop.zw;
+    uv = crop.xy + ((corner - 0.5) * turn + 0.5) * crop.zw;
     gl_Position = vec4(rect.xy + corner * rect.zw, 0.0, 1.0);
 }";
 
 const FRAGMENT: &str = "
 uniform sampler2D image;
+uniform vec3 tone; // gamma, brightness, contrast
+uniform vec4 ground; // background, and whether to use a checkerboard instead
 in vec2 uv;
 out vec4 color;
 void main() {
     vec4 pixel = texture(image, uv);
+    // Tones apply to straight alpha.
+    vec3 rgb = pow(pixel.rgb / max(pixel.a, 0.001), vec3(1.0 / tone.x));
+    rgb = clamp((rgb - 0.5) * tone.z + 0.5 + tone.y, 0.0, 1.0);
     vec2 cell = floor(gl_FragCoord.xy / 8.0);
     float checker = mod(cell.x + cell.y, 2.0) < 0.5 ? 0.4 : 0.6;
-    color = vec4(pixel.rgb + checker * (1.0 - pixel.a), 1.0);
+    vec3 behind = mix(ground.rgb, vec3(checker), ground.a);
+    color = vec4(mix(behind, rgb, pixel.a), 1.0);
 }";
 
 struct Tile {
@@ -41,11 +49,38 @@ struct Tile {
     crop: [f32; 4],
 }
 
+/// How to show the image, whatever its size and place.
+pub struct Look {
+    pub anti_alias: bool,
+    pub checkerboard: bool,
+    /// Gamma, brightness and contrast, each from -32 to 32.
+    pub tone: [i32; 3],
+}
+
+impl Look {
+    /// The same ranges as nsxiv: gamma up to 10, contrast up to 4.
+    fn tone(&self) -> [f32; 3] {
+        let [gamma, brightness, contrast] = self.tone.map(|v| v as f32 / 32.0);
+        let factor = |v: f32, most: f32| 1.0 + v * if v < 0.0 { 1.0 } else { most - 1.0 };
+        // At zero gamma everything would be black; avoid dividing by it.
+        [
+            factor(gamma, 10.0).max(0.001),
+            brightness,
+            factor(contrast, 4.0),
+        ]
+    }
+}
+
+/// An image drawn over everything, pixel for pixel.
+type Overlay = Option<(glow::Texture, [f64; 2])>;
+
 pub struct Renderer {
     gl: glow::Context,
     program: glow::Program,
     tiles: Vec<Tile>,
     size: (u32, u32),
+    bar: Overlay,
+    message: Overlay,
 }
 
 /// Splits a length into (start, length) pieces of at most `max`.
@@ -88,6 +123,8 @@ impl Renderer {
                 program,
                 tiles: Vec::new(),
                 size: (0, 0),
+                bar: None,
+                message: None,
             })
         }
     }
@@ -152,27 +189,7 @@ impl Renderer {
                         (y + th + border).min(h) - ty,
                     ];
                     let [fw, fh] = [held[2] as f32, held[3] as f32];
-                    let texture = gl.create_texture()?;
-                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    for (name, value) in [
-                        (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR),
-                        (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
-                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
-                    ] {
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
-                    }
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        held[2] as i32,
-                        held[3] as i32,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(None),
-                    );
+                    let texture = self.texture(held[2], held[3], None)?;
                     self.tiles.push(Tile {
                         texture,
                         held,
@@ -199,32 +216,91 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&self, view: Option<&View>, broken: bool) {
+    fn texture(&self, w: u32, h: u32, pixels: Option<&[u8]>) -> Result<glow::Texture, String> {
         let gl = &self.gl;
-        let [r, g, b] = if broken { BROKEN } else { BACKGROUND };
+        // SAFETY: the context is current. `pixels` is a whole RGBA image.
+        unsafe {
+            let texture = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for name in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, name, glow::CLAMP_TO_EDGE as i32);
+            }
+            for name in [
+                glow::UNPACK_ROW_LENGTH,
+                glow::UNPACK_SKIP_PIXELS,
+                glow::UNPACK_SKIP_ROWS,
+            ] {
+                gl.pixel_store_i32(name, 0);
+            }
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w as i32,
+                h as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(pixels),
+            );
+            Ok(texture)
+        }
+    }
+
+    /// Shows an image along the bottom edge.
+    pub fn set_bar(&mut self, image: Option<RgbaImage>) {
+        self.bar = self.overlay(self.bar, image);
+    }
+
+    /// Shows an image in the middle, in place of a picture.
+    pub fn set_message(&mut self, image: Option<RgbaImage>) {
+        self.message = self.overlay(self.message, image);
+    }
+
+    fn overlay(&self, old: Overlay, image: Option<RgbaImage>) -> Overlay {
+        if let Some((texture, _)) = old {
+            // SAFETY: the context is current, and the caller drops `old`.
+            unsafe { self.gl.delete_texture(texture) };
+        }
+        let image = image?;
+        let (w, h) = image.dimensions();
+        let texture = self.texture(w, h, Some(image.as_raw())).ok()?;
+        Some((texture, [f64::from(w), f64::from(h)]))
+    }
+
+    /// Fills a window of the given size. The view may leave room at its bottom.
+    pub fn draw(&self, [w, h]: [f64; 2], view: Option<&View>, look: &Look, broken: bool) {
+        let gl = &self.gl;
+        let ground = if broken { BROKEN } else { BACKGROUND };
+        let [r, g, b] = ground.map(|v| f32::from(v) / 255.0);
+        let checker = f32::from(u8::from(look.checkerboard));
+        let uniform = |name| {
+            // SAFETY: the program is valid.
+            unsafe { gl.get_uniform_location(self.program, name) }
+        };
         // SAFETY: the context is current.
         unsafe {
+            gl.viewport(0, 0, w as i32, h as i32);
             gl.clear_color(r, g, b, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.uniform_4_f32(uniform("ground").as_ref(), r, g, b, checker);
+            gl.uniform_3_f32_slice(uniform("tone").as_ref(), &look.tone());
         }
-        let Some(view) = view else { return };
-        let [w, h] = view.win;
-        // Whole pixels keep a 100% image sharp.
-        let [px, py] = view.pos.map(f64::round);
-        // SAFETY: the context is current and owns every object used here.
-        unsafe {
-            let rect = gl.get_uniform_location(self.program, "rect");
-            let crop = gl.get_uniform_location(self.program, "crop");
-            gl.viewport(0, 0, w as i32, h as i32);
-            for tile in &self.tiles {
-                let [x, y, tw, th] = tile.area.map(|v| f64::from(v) * view.zoom);
-                let (x, y) = (px + x, py + y);
-                // Very long, thin images would otherwise fall between pixels.
-                let (tw, th) = (tw.max(1.0), th.max(1.0));
-                if x >= w || y >= h || x + tw <= 0.0 || y + th <= 0.0 {
-                    continue;
-                }
-                gl.bind_texture(glow::TEXTURE_2D, Some(tile.texture));
+        let (rect, crop, turn) = (uniform("rect"), uniform("crop"), uniform("turn"));
+        let quad = |texture, [x, y, tw, th]: [f64; 4], part: &[f32; 4], by: &Turn, smooth| {
+            if x >= w || y >= h || x + tw <= 0.0 || y + th <= 0.0 {
+                return;
+            }
+            let (small, large) = match smooth {
+                true => (glow::LINEAR_MIPMAP_LINEAR, glow::LINEAR),
+                false => (glow::NEAREST, glow::NEAREST),
+            };
+            let [[a, b], [c, d]] = by.map(|row| row.map(|v| v as f32));
+            // SAFETY: the context is current and owns every object used here.
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, small as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, large as i32);
                 gl.uniform_4_f32(
                     rect.as_ref(),
                     (x / w * 2.0 - 1.0) as f32,
@@ -232,9 +308,43 @@ impl Renderer {
                     (tw / w * 2.0) as f32,
                     (-th / h * 2.0) as f32,
                 );
-                gl.uniform_4_f32_slice(crop.as_ref(), &tile.crop);
+                gl.uniform_4_f32_slice(crop.as_ref(), part);
+                gl.uniform_matrix_2_f32_slice(turn.as_ref(), false, &[a, b, c, d]);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
+        };
+        if let Some(view) = view {
+            // Whole pixels keep a 100% image sharp.
+            let [px, py] = view.pos.map(f64::round);
+            let size = [self.size.0, self.size.1].map(f64::from);
+            for tile in &self.tiles {
+                let [x, y, tw, th] = tile.area.map(f64::from);
+                // Two opposite corners, as offsets from the image's middle.
+                let corners = [[x, y], [x + tw, y + th]].map(|c| {
+                    let from = [0, 1].map(|i| c[i] / size[i] - 0.5);
+                    [0, 1].map(|i| {
+                        let to = view.turn[0][i] * from[0] + view.turn[1][i] * from[1];
+                        (to + 0.5) * view.img[i] * view.zoom
+                    })
+                });
+                let [start, end] = [f64::min, f64::max]
+                    .map(|pick| [0, 1].map(|i| pick(corners[0][i], corners[1][i])));
+                // Very long, thin images would otherwise fall between pixels.
+                let [tw, th] = [0, 1].map(|i| (end[i] - start[i]).max(1.0));
+                let place = [px + start[0], py + start[1], tw, th];
+                quad(tile.texture, place, &tile.crop, &view.turn, look.anti_alias);
+            }
+        }
+        // SAFETY: the context is current.
+        unsafe { gl.uniform_3_f32(uniform("tone").as_ref(), 1.0, 0.0, 1.0) };
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        let bar = self.bar.map_or(0.0, |(_, size)| size[1]);
+        if let Some((texture, [mw, mh])) = self.message {
+            let y = ((h - bar - mh) / 2.0).round();
+            quad(texture, [0.0, y, mw, mh], &whole, &UPRIGHT, false);
+        }
+        if let Some((texture, [bw, bh])) = self.bar {
+            quad(texture, [0.0, h - bh, bw, bh], &whole, &UPRIGHT, false);
         }
     }
 }

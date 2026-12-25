@@ -119,6 +119,8 @@ pub struct Player {
     pub broken: bool,
 
     index: usize,
+    /// Used in place of the delays in the file.
+    pace: Option<Duration>,
     delay: Duration,
     /// When the current frame has been shown long enough; `None` if stopped.
     due: Option<Instant>,
@@ -146,10 +148,11 @@ impl Player {
         picture: &Picture,
         open: impl Fn(usize) -> Stream + 'static,
         playing: bool,
+        pace: Option<Duration>,
         now: Instant,
     ) -> Option<Self> {
         let plays = picture.plays?;
-        let delay = picture.frames[0].delay;
+        let delay = pace.unwrap_or(picture.frames[0].delay);
         let kept = picture.frames.clone();
         Some(Player {
             stream: (!picture.complete).then(|| open(kept.len())),
@@ -161,6 +164,7 @@ impl Player {
             collected: false,
             broken: picture.incomplete,
             index: 0,
+            pace,
             delay,
             due: playing.then(|| now + delay),
             upcoming: 1,
@@ -206,15 +210,15 @@ impl Player {
         };
         self.set(self.upcoming, &frame);
         // Keep time over small delays, but do not rush after a long one.
-        let start = if now - due < frame.delay { due } else { now };
-        self.due = Some(start + frame.delay);
+        let start = if now - due < self.delay { due } else { now };
+        self.due = Some(start + self.delay);
         Some(frame)
     }
 
     fn set(&mut self, index: usize, frame: &Frame) {
         self.index = index;
         self.upcoming = index + 1;
-        self.delay = frame.delay;
+        self.delay = self.pace.unwrap_or(frame.delay);
     }
 
     /// When to call `tick` again. `None` means not before the stream wakes us.
@@ -245,9 +249,13 @@ impl Player {
         self.goal = (goal != self.index).then_some(goal);
     }
 
-    /// The frame number and count, while paused.
-    pub fn paused_at(&self) -> Option<(usize, Option<usize>)> {
-        (self.due.is_none() && !self.ended).then_some((self.index + 1, self.total))
+    /// The frame number, and the count if it is known.
+    pub fn position(&self) -> (usize, Option<usize>) {
+        (self.index + 1, self.total)
+    }
+
+    pub fn playing(&self) -> bool {
+        self.due.is_some()
     }
 
     /// The whole animation, once, when all of it turned out to fit in memory.
@@ -354,7 +362,11 @@ mod tests {
             incomplete: false,
         };
         let now = Instant::now();
-        (Player::new(&picture, open, true, now).unwrap(), log, now)
+        (
+            Player::new(&picture, open, true, None, now).unwrap(),
+            log,
+            now,
+        )
     }
 
     /// Follows deadlines, and lists (time in ms, frame index).
@@ -394,7 +406,7 @@ mod tests {
             run(&mut p, t, 99).iter().map(|s| s.1).collect::<Vec<_>>(),
             [1, 0, 1]
         );
-        assert_eq!((p.deadline(), p.paused_at()), (None, None));
+        assert_eq!((p.deadline(), p.playing()), (None, false));
         p.toggle(t);
         assert_eq!(
             run(&mut p, t, 99).iter().map(|s| s.1).collect::<Vec<_>>(),
@@ -412,6 +424,13 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_pace_replaces_the_delays() {
+        let (mut p, _, t) = player(3, 4, 0, false);
+        p.pace = Some(Duration::from_millis(20));
+        assert_eq!(run(&mut p, t, 3), [(100, 1), (120, 2), (140, 0)]);
+    }
+
+    #[test]
     fn steps_pause_and_stop_at_both_ends() {
         let (mut p, _, t) = player(5, 4, 0, false);
         for (by, index) in [(2, 2), (-1, 1), (99, 4), (1, 4), (-99, 0), (-1, 0)] {
@@ -420,7 +439,7 @@ mod tests {
             assert_eq!(p.index, index, "after {by}");
             assert_eq!(p.deadline(), None);
         }
-        assert_eq!(p.paused_at(), Some((1, Some(5))));
+        assert_eq!(p.position(), (1, Some(5)));
         p.toggle(t);
         assert_eq!(run(&mut p, t, 1), [(100, 1)]);
     }

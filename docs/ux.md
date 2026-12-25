@@ -32,9 +32,9 @@ Baseline: the nsxiv(1) man page, checked against nsxiv's source (commit a15c627)
 - The right side is reserved for the later metadata/histogram panel. It is empty and takes no width until then. Fit modes use the area left over.
 
 ## 2. Status bar
-- Left: file name and size, or the output of `image-info` / `thumb-info`.
-- Right: count being typed, slideshow delay, gamma/brightness/contrast if changed, frame `3/12` with play/pause, zoom, mark `*`, position `4/210`. When narrow, the left text shortens first.
-- Errors and notices replace the left text for 4 seconds.
+- Left: path as given and size in pixels, or the output of `image-info` / `thumb-info`. The window title holds the file name only.
+- Right: count being typed, slideshow delay, gamma/brightness/contrast if changed, frame `3/12` with play/pause, zoom, mark `*`, position `4/210`. When narrow, the left text shortens first, from its start.
+- Notices replace the left text for 4 seconds. A file that cannot be shown has its error in the middle of the window for as long as it is current.
 
 ## 3. Default keys
 A number typed first is the *count* `n`. `Esc` clears it. Without a count, `n` is 1 unless stated.
@@ -97,7 +97,7 @@ Left click acts on release and only if the pointer moved under 4 px, so a drag n
 - GIF, WebP, APNG and JXL share the same controls and use the file's own delays and loop count.
 - Stepping a frame pauses playback. Changing image and returning restarts at frame 1.
 - While paused, the bar shows the pause state, so a still frame isn't mistaken for a still image.
-- Slideshow waits for its delay only; it does not wait for an animation to finish. Bad files are skipped after that delay.
+- Slideshow waits for its delay only, from the moment an image is shown, and starts over after the last one; it does not wait for an animation to finish. Bad files are skipped after that delay.
 
 ## 6. Marks and pipes
 - Marks belong to the list, not to disk, and survive mode changes and reloads.
@@ -112,13 +112,14 @@ Typical filter: `find . -name '*.jxl' -print0 | goz -0iot | xargs -0 ...`
 | Status | Flags |
 |---|---|
 | Kept | `-A -a -b -c -f -G -g -H -h -i -N -n -o -p -q -r -S -s -t -v -Z -z -0`, their long forms, `--bar`, `--no-bar`, `--anti-alias`, `--alpha-layer`, `--assume-files`, `--cache-allow`, `--cache-deny`, `--update-cache` |
+| Not built yet | `-c -e -p -t`, `--cache-*`, `--update-cache`, `--config`: exit 2 with a message |
 | X11 only | `-e/--embed`: on Wayland, exit 2 with a clear message |
 | Partial on Wayland | `-g`: size is used; position is ignored with a warning |
 | Added | `--config FILE`, `--no-animate`, `--siblings[=no]`. No nsxiv flag is dropped |
 
 `-p` also stops goz from writing caches. Scripts still run and may write their own files.
 
-**Which files are listed:** several files or stdin: exactly those. A directory: its images. One single file: the rest of its folder too, starting at that file. This last rule is off with `-i`, `-o`, or `--siblings=no`.
+**Which files are listed:** several files or stdin: exactly those. A directory: its images. One single file: the rest of its folder too, starting at that file. This last rule is off with `-i`, `-o`, `-n`, or `--siblings=no`; `--siblings` turns it on again. Paths from stdin appear as they arrive, before files named on the command line.
 
 ## 8. Script compatibility
 Look-up order: `$XDG_CONFIG_HOME/goz/exec/`, then `$XDG_CONFIG_HOME/nsxiv/exec/`. Existing scripts are found without copying.

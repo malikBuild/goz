@@ -1,6 +1,9 @@
 //! The window and its OpenGL context.
 
-use crate::render::Renderer;
+use crate::{
+    args::{Geometry, Offset, Options},
+    render::Renderer,
+};
 use glutin::{
     config::ConfigTemplateBuilder,
     context::{
@@ -13,11 +16,11 @@ use glutin::{
 use glutin_winit::{DisplayBuilder, GlWindow};
 use std::{error::Error, num::NonZeroU32};
 use winit::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event_loop::ActiveEventLoop,
     platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11},
     raw_window_handle::HasWindowHandle,
-    window::Window,
+    window::{Fullscreen, Window, WindowAttributes},
 };
 
 pub struct Gfx {
@@ -27,15 +30,45 @@ pub struct Gfx {
     pub window: Window,
 }
 
+fn place(
+    attributes: WindowAttributes,
+    event_loop: &ActiveEventLoop,
+    geometry: &Geometry,
+) -> WindowAttributes {
+    let [w, h] = geometry.size;
+    let Some(monitor) = event_loop.primary_monitor() else {
+        // Wayland: it neither tells the screen nor takes a place.
+        let size = [w.unwrap_or(1024), h.unwrap_or(768)];
+        return attributes.with_inner_size(LogicalSize::<u32>::from(size));
+    };
+    let PhysicalSize { width, height } = monitor.size();
+    let size = |given: Option<u32>, usual: f64, screen: u32| {
+        // Leave room for a title bar and panels.
+        given.unwrap_or((screen / 10 * 9).min((usual * monitor.scale_factor()) as u32))
+    };
+    let size = [size(w, 1024.0, width), size(h, 768.0, height)];
+    let attributes = attributes.with_inner_size(PhysicalSize::<u32>::from(size));
+    if geometry.place == [None, None] {
+        return attributes;
+    }
+    let at = |i: usize, screen: u32| match geometry.place[i] {
+        Some(Offset::Start(v)) => v,
+        Some(Offset::End(v)) => (screen as i32 - size[i] as i32).saturating_sub(v),
+        None => 0,
+    };
+    attributes.with_position(PhysicalPosition::new(at(0, width), at(1, height)))
+}
+
 impl Gfx {
-    pub fn new(event_loop: &ActiveEventLoop) -> Result<Self, Box<dyn Error>> {
+    pub fn new(event_loop: &ActiveEventLoop, o: &Options) -> Result<Self, Box<dyn Error>> {
         // Hidden until there is something to show, or loading takes a while.
         let attributes = Window::default_attributes()
             .with_title("göz")
-            .with_inner_size(LogicalSize::new(1024, 768))
-            .with_visible(false);
-        let attributes = WindowAttributesExtX11::with_name(attributes, "goz", "goz");
-        let attributes = WindowAttributesExtWayland::with_name(attributes, "goz", "goz");
+            .with_visible(false)
+            .with_fullscreen(o.fullscreen.then_some(Fullscreen::Borderless(None)));
+        let attributes = place(attributes, event_loop, &o.geometry);
+        let attributes = WindowAttributesExtX11::with_name(attributes, "goz", &o.name);
+        let attributes = WindowAttributesExtWayland::with_name(attributes, &o.name, "goz");
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attributes))
             .build(event_loop, ConfigTemplateBuilder::new(), |mut configs| {

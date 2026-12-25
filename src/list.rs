@@ -1,25 +1,37 @@
-//! The files to browse, and the position among them.
+//! The files to browse, their marks, and the position among them.
 
-use image::ImageFormat;
 use std::{
-    cmp::Ordering,
-    fs, io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
+struct File {
+    path: PathBuf,
+    marked: bool,
+}
+
 #[derive(Default)]
 pub struct List {
-    files: Vec<PathBuf>,
+    files: Vec<File>,
     at: usize,
     /// The file viewed before this one.
     previous: usize,
     backward: bool,
+    /// The file marked or unmarked last.
+    last_mark: usize,
+}
+
+fn unmarked(files: Vec<PathBuf>) -> impl Iterator<Item = File> {
+    files.into_iter().map(|path| File {
+        path,
+        marked: false,
+    })
 }
 
 impl List {
     pub fn new(files: Vec<PathBuf>) -> Self {
         List {
-            files,
+            files: unmarked(files).collect(),
             ..Default::default()
         }
     }
@@ -27,13 +39,28 @@ impl List {
     /// Swaps in a longer list, staying on the current file.
     pub fn replace(&mut self, files: Vec<PathBuf>) {
         let same = |f: &PathBuf| Some(f.as_path()) == self.current();
-        self.at = files.iter().position(same).unwrap_or(0);
-        self.previous = self.at;
-        self.files = files;
+        let at = files.iter().position(same).unwrap_or(0);
+        let marked = self.is_marked();
+        *self = List::new(files);
+        self.start_at(at);
+        self.last_mark = at;
+        if marked {
+            self.toggle_mark();
+        }
+    }
+
+    pub fn append(&mut self, files: Vec<PathBuf>) {
+        self.files.extend(unmarked(files));
+    }
+
+    /// Makes this the first file to be viewed.
+    pub fn start_at(&mut self, at: usize) {
+        self.at = at;
+        self.previous = at;
     }
 
     pub fn current(&self) -> Option<&Path> {
-        self.files.get(self.at).map(PathBuf::as_path)
+        self.files.get(self.at).map(|f| f.path.as_path())
     }
 
     pub fn len(&self) -> usize {
@@ -67,8 +94,10 @@ impl List {
         if self.at < self.files.len() {
             self.files.remove(self.at);
         }
-        if self.previous > self.at {
-            self.previous -= 1;
+        for index in [&mut self.previous, &mut self.last_mark] {
+            if *index > self.at {
+                *index -= 1;
+            }
         }
         self.at = self.at.min(self.files.len().saturating_sub(1));
     }
@@ -80,84 +109,68 @@ impl List {
             near.reverse();
         }
         let near = near.into_iter().flatten();
-        near.filter_map(|i| self.files.get(i).cloned()).collect()
+        near.filter_map(|i| Some(self.files.get(i)?.path.clone()))
+            .collect()
     }
-}
 
-/// Turns command-line paths into the list of files. Reads directories.
-pub fn scan(args: Vec<PathBuf>, siblings: bool) -> Vec<PathBuf> {
-    if let [file] = args.as_slice()
-        && siblings
-        && !file.is_dir()
-    {
-        let mut files = images_in(file.parent().unwrap_or(Path::new(""))).unwrap_or_default();
-        if !files.contains(file) {
-            files.push(file.clone());
-            files.sort_by(|a, b| natural(a, b));
+    pub fn is_marked(&self) -> bool {
+        self.files.get(self.at).is_some_and(|f| f.marked)
+    }
+
+    pub fn toggle_mark(&mut self) {
+        if let Some(file) = self.files.get_mut(self.at) {
+            file.marked = !file.marked;
+            self.last_mark = self.at;
         }
-        return files;
     }
-    let expand = |arg: PathBuf| match arg.is_dir() {
-        true => images_in(&arg).unwrap_or_else(|e| {
-            eprintln!("goz: {}: {e}", arg.display());
-            Vec::new()
-        }),
-        false => vec![arg],
-    };
-    args.into_iter().flat_map(expand).collect()
-}
 
-fn images_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let here = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    let mut files: Vec<_> = fs::read_dir(here)?
-        .flatten()
-        .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
-        .map(|e| dir.join(e.file_name()))
-        .filter(|p| is_image(p) && p.is_file())
-        .collect();
-    files.sort_by(|a, b| natural(a, b));
-    Ok(files)
-}
-
-fn is_image(path: &Path) -> bool {
-    let jxl = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("jxl"));
-    jxl || ImageFormat::from_path(path).is_ok_and(|f| f.reading_enabled())
-}
-
-/// Orders names the way people do: ignoring case, and with 2 before 10.
-/// Accented letters follow z, because real collation needs a locale library.
-fn natural(a: &Path, b: &Path) -> Ordering {
-    let key = |p: &Path| p.to_string_lossy().to_lowercase();
-    let (ka, kb) = (key(a), key(b));
-    let (mut x, mut y) = (ka.as_str(), kb.as_str());
-    while let (Some(cx), Some(cy)) = (x.chars().next(), y.chars().next()) {
-        let order = if cx.is_ascii_digit() && cy.is_ascii_digit() {
-            let (nx, ny) = (take_number(&mut x), take_number(&mut y));
-            nx.len().cmp(&ny.len()).then(nx.cmp(ny))
-        } else {
-            x = &x[cx.len_utf8()..];
-            y = &y[cy.len_utf8()..];
-            cx.cmp(&cy)
+    /// Gives every file from the last one marked or unmarked up to the current
+    /// one the same state.
+    pub fn mark_range(&mut self) {
+        let Some(last) = self.files.get(self.last_mark) else {
+            return;
         };
-        if order.is_ne() {
-            return order;
+        let marked = last.marked;
+        let range = self.last_mark.min(self.at)..=self.last_mark.max(self.at);
+        for file in &mut self.files[range] {
+            file.marked = marked;
+        }
+        self.last_mark = self.at;
+    }
+
+    pub fn invert_marks(&mut self) {
+        self.files.iter_mut().for_each(|f| f.marked = !f.marked);
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.files.iter_mut().for_each(|f| f.marked = false);
+    }
+
+    /// Goes past `by` marked files, or to the last one there is.
+    pub fn step_marked(&mut self, by: isize) {
+        let marked = |i: &usize| self.files[*i].marked;
+        let skip = by.unsigned_abs();
+        let to = if by > 0 {
+            let after = (self.at + 1..self.files.len()).filter(marked);
+            after.take(skip).last()
+        } else {
+            (0..self.at).rev().filter(marked).take(skip).last()
+        };
+        if let Some(to) = to {
+            self.go(to);
         }
     }
-    x.len().cmp(&y.len()).then_with(|| a.cmp(b))
-}
 
-/// Splits leading digits off `s` and returns them without leading zeros.
-fn take_number<'a>(s: &mut &'a str) -> &'a str {
-    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (number, rest) = s.split_at(end);
-    *s = rest;
-    number.trim_start_matches('0')
+    /// Marked paths as they were given, each followed by `end`. With `pick`,
+    /// the current one if none is marked.
+    pub fn marked(&self, end: u8, pick: bool) -> Vec<u8> {
+        let pick = pick && !self.files.iter().any(|f| f.marked);
+        let files = self.files.iter().enumerate();
+        let files = files.filter(|(i, f)| f.marked || pick && *i == self.at);
+        files
+            .flat_map(|(_, f)| f.path.as_os_str().as_bytes().iter().copied().chain([end]))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -170,17 +183,6 @@ mod tests {
 
     fn at(list: &List) -> &str {
         list.current().unwrap().to_str().unwrap()
-    }
-
-    #[test]
-    fn natural_order() {
-        let sorted = [
-            "1.png", "a2.png", "A10.png", "a10b.png", "b007", "b7", "b8", "göz", "çay",
-        ];
-        let mut files = sorted.map(PathBuf::from).to_vec();
-        files.reverse();
-        files.sort_by(|a, b| natural(a, b));
-        assert_eq!(files, sorted.map(PathBuf::from));
     }
 
     #[test]
@@ -237,24 +239,79 @@ mod tests {
     #[test]
     fn replacing_keeps_the_place() {
         let mut l = List::new(vec!["3".into()]);
-        l.replace(list(5).files);
+        l.toggle_mark();
+        l.replace((1..=5).map(|i| i.to_string().into()).collect());
         assert_eq!((at(&l), l.number(), l.len()), ("3", 3, 5));
+        assert_eq!(l.marked(b'\n', false), b"3\n");
+        l.go_previous();
+        assert_eq!(at(&l), "3", "nothing else was viewed");
+    }
+
+    fn marks(l: &List) -> String {
+        String::from_utf8(l.marked(b' ', false)).unwrap()
     }
 
     #[test]
-    fn scans_folders_and_siblings() {
-        let dir = std::env::temp_dir().join(format!("goz-scan-{}", std::process::id()));
-        fs::create_dir_all(dir.join("folder.png")).unwrap();
-        for name in ["10.png", "9.JPG", ".hidden.png", "notes.txt"] {
-            fs::write(dir.join(name), "").unwrap();
+    fn marks_ranges_and_inverts() {
+        let mut l = list(6);
+        l.go(1);
+        l.toggle_mark();
+        l.go(3);
+        l.mark_range();
+        assert_eq!(marks(&l), "2 3 4 ");
+        l.go(2);
+        l.toggle_mark();
+        l.go(1);
+        l.mark_range();
+        assert_eq!(marks(&l), "4 ", "a range can also unmark, and go backward");
+        l.invert_marks();
+        assert_eq!(marks(&l), "1 2 3 5 6 ");
+        l.clear_marks();
+        assert_eq!(marks(&l), "");
+    }
+
+    #[test]
+    fn steps_between_marks() {
+        let mut l = list(9);
+        for i in [1, 4, 7] {
+            l.go(i);
+            l.toggle_mark();
         }
-        let paths = |names: &[&str]| names.iter().map(|n| dir.join(n)).collect::<Vec<_>>();
-        assert_eq!(scan(vec![dir.clone()], true), paths(&["9.JPG", "10.png"]));
-        let all = paths(&["9.JPG", "10.png", "notes.txt"]);
-        assert_eq!(scan(paths(&["notes.txt"]), true), all);
-        assert_eq!(scan(paths(&["10.png"]), false), paths(&["10.png"]));
-        let two = paths(&["10.png", "9.JPG"]);
-        assert_eq!(scan(two.clone(), true), two);
-        fs::remove_dir_all(dir).unwrap();
+        l.go(0);
+        for (by, expected) in [(1, "2"), (1, "5"), (9, "8"), (1, "8"), (-2, "2"), (-1, "2")] {
+            l.step_marked(by);
+            assert_eq!(at(&l), expected);
+        }
+    }
+
+    #[test]
+    fn marks_survive_removal() {
+        let mut l = list(5);
+        l.go(3);
+        l.toggle_mark();
+        l.go(1);
+        l.remove();
+        assert_eq!(marks(&l), "4 ");
+        l.go(3);
+        l.mark_range();
+        assert_eq!(marks(&l), "4 5 ");
+        l.remove();
+        assert_eq!(marks(&l), "4 ");
+        (0..5).for_each(|_| l.remove());
+        l.toggle_mark();
+        l.mark_range();
+        l.step_marked(1);
+        assert_eq!(marks(&l), "");
+    }
+
+    #[test]
+    fn prints_paths_as_given() {
+        use std::{ffi::OsStr, path::PathBuf};
+        let odd = |b: &'static [u8]| PathBuf::from(OsStr::from_bytes(b));
+        let mut l = List::new(vec![odd(b"./a\nb"), odd(b"x//\xFF "), "c".into()]);
+        assert_eq!(l.marked(0, false), b"");
+        assert_eq!(l.marked(0, true), b"./a\nb\0");
+        l.invert_marks();
+        assert_eq!(l.marked(0, true), b"./a\nb\0x//\xFF \0c\0");
     }
 }

@@ -1,7 +1,7 @@
 # göz architecture
 Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts, slideshow). Binary and crate name: `goz`. Keys, screens, config and command line are covered in the UX design.
 
-**Status:** milestones 1 and 2 are built; the rest is design. Items marked *measured* come from a throwaway test on a 4-core cloud machine; all other numbers are targets or defaults to tune.
+**Status:** milestones 1 to 4 are built; the rest is design. Items marked *measured* come from a throwaway test on a 4-core cloud machine; all other numbers are targets or defaults to tune.
 
 ## 1. Principles
 1. The UI thread never decodes, reads directories, or waits for a script.
@@ -12,9 +12,9 @@ Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts
 ## 2. Dependencies
 | Need | Choice | Reason |
 |---|---|---|
-| Window | `winit 0.30.13` | Wayland and X11; the version egui requires |
-| UI | `egui 0.38.1`, `egui-winit 0.38.1` | Text, bar, grid and panels without a heavy toolkit |
-| Drawing | `egui_glow 0.38.1`, `glow 0.17`, `glutin 0.32.3`, `glutin-winit 0.5` | See below |
+| Window | `winit 0.30.13` | Wayland and X11 |
+| Text | `ab_glyph 0.2.33` | See below |
+| Drawing | `glow 0.17`, `glutin 0.32.3`, `glutin-winit 0.5` | See below |
 | Common formats | `image 0.25.10` | GIF, WebP, PNG/APNG, JPEG, TIFF, BMP, ICO, QOI and others. No EXR: it adds 7 crates |
 | JPEG XL | `jxl 0.8.0` | Used directly: the `image` integration returns one frame only. SSE4.2, AVX and NEON code only: AVX-512 was no faster |
 | Colour | `moxcms 0.8` | Same line `image` uses; 0.9 would compile a second copy |
@@ -22,31 +22,38 @@ Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts
 | Exif | `kamadak-exif 0.6` | Orientation, and the thumbnail embedded in JPEGs |
 | File changes | `notify 9.0` | Reload on change |
 
-Version pins to respect: `egui_glow` needs `glow ^0.17` (0.18 exists and will not match), and egui needs Rust 1.95 or newer. These requirements were read from crates.io; a full build has not been tried.
+**Own text, not egui.** Each line is drawn on the CPU into an image that the same shader shows; thumbnail labels will use the same code. *Measured* as additions to our 109 crates and to a small winit program:
+
+| Choice | Crates | Binary |
+|---|---|---|
+| `ab_glyph` (chosen) | +4 | +0.14 MB, and 0.11 MB for the font |
+| `fontdue` | +8 | +0.11 MB, and the font; it parses whole fonts up front, which is slow for large ones |
+| `egui`, `egui_glow`, `egui-winit` | +46 | +4.3 MB |
+
+**Font.** We bundle a subset of Noto Sans (OFL 1.1, licence in `assets/`) with Latin, Greek and Cyrillic, so the bar looks the same everywhere and needs no setup. For any other character a thread asks `fc-match` for a system font that has it; without one a box is drawn. Text is not shaped: Arabic letters stay unjoined and in reading order from the left, and Indic marks may be misplaced. The window title, drawn by the desktop, is correct. Subset made with `pyftsubset --layout-features= --no-hinting --notdef-outline`.
 
 **glow, not wgpu.** We draw textured rectangles, which OpenGL handles with fewer dependencies. Startup should also be quicker, but that is an expectation to check in milestone 1.
-
-**egui-winit, not eframe.** We need control over the first frame, redraw timing, window class and texture uploads. The cost is a few hundred lines of window setup.
 
 ## 3. Modules
 ```
 main        start-up, exit code, stdout output
-app         state and actions; no drawing, no I/O
-list        file list, directory scan, marks, position history
+args        command line
+app         state, and reactions to events (keys: what keys and the pointer do; status: what the text says)
+list        file list, marks, position history (scan: folders and stdin; slideshow: its clock)
 decode      format detection, Decoder trait, one file per backend
 model       ImageInfo, Frame, Pixels
 loader      worker pool, priorities, cancellation, cache
 player      animation clock and frame queue
 runner      threads for a decoder, and its cancel flag (and color: conversion to sRGB)
 render      GL textures, tiles, shader (zoom, rotate, gamma, brightness, contrast)
-ui          bar, thumbnail grid, messages
+bar, text   status bar and messages; drawing text (later: the thumbnail grid)
 thumbs      thumbnail generation and disk cache
 script      key-handler, info and title scripts
 ```
 
-The worker queue is a `Mutex` and a `Condvar`, not a channel crate. Until `app` and `ui` are needed, their work is in `main`, and `window` holds the OpenGL setup.
+The worker queue is a `Mutex` and a `Condvar`, not a channel crate. `window` holds the OpenGL setup. The command line has its own small parser, because grouped short flags with values must work as in nsxiv.
 
-Dependencies point one way: `ui`/`render` → `app` → `loader` → `decode` → `model`. `app` takes actions and returns effects, so it can be tested without a window.
+`app` ties the parts together. Everything with rules worth testing (list, queue, player, slideshow, view, arguments, text) knows nothing of windows or threads.
 
 ## 4. Image model
 ```rust
@@ -195,7 +202,6 @@ nsxiv stops responding until `key-handler` exits. göz does not.
 | A decoder aborts the process | Limits first; separate process if it happens in practice |
 | Missing or poor OpenGL drivers | Clear start-up error; test with Mesa software rendering |
 | `winit` marks drag and drop as incomplete on Linux | Do not rely on it in this version |
-| Window setup without eframe costs more time | Prove it first, in milestone 1 |
 
 ## 14. Milestones
 **1.** Window, one still image, zoom and pan. Check start-up time and the glow choice here. **2.** Loader, preloading, cache and every still format. **3.** GIF, WebP, APNG and JXL animation. **4.** File list, marks, pipes and slideshow. **5.** Thumbnail grid and cache. **6.** Scripts, reload on change, bad-file tests.
