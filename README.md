@@ -1,5 +1,7 @@
 # göz
 
+[![AI:X EXECUTE](https://img.shields.io/badge/AI-EXECUTE-grey?style=flat&logoSize=auto&labelColor=13171f)](https://0rwx.com)
+
 A small, keyboard-driven image viewer in Rust, for Wayland and X11. The command is `goz`; *göz* is Turkish for "eye".
 
 <img src="docs/screenshots/image.png" width="49%" alt="An image open in göz"> <img src="docs/screenshots/transparency.png" width="49%" alt="A transparent image over a checkerboard">
