@@ -205,64 +205,7 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         thread::spawn(move || proxy.send_event(Event::Font(find_font("sans-serif", c))));
     });
 
-    let mut grid = Grid::default();
-    grid.level = options.level;
-    grid.arrange([1.0; 2], 1.0, 0, 0);
-
-    // The first file need not wait for the scan.
-    let first = options.files.first().filter(|f| !is_dir(f, &options));
-    let first = first.filter(|_| !options.stdin && options.start.is_none());
-    let mut app = App {
-        proxy: event_loop.create_proxy(),
-        list: List::new(first.cloned().into_iter().collect()),
-        loader,
-        oldest: 0,
-        status: Status::Loading,
-        moved: true,
-        listed: false,
-        stop: Arc::default(),
-        asked: false,
-        opened: false,
-        gfx: None,
-        visible: false,
-        view: None,
-        fitted: (0, 0),
-        look: Look {
-            anti_alias: options.anti_alias,
-            checkerboard: options.checkerboard,
-            tone: [options.gamma, 0, 0],
-        },
-        text,
-        show_bar: options.bar,
-        shown: Shown::default(),
-        notice: None,
-        slideshow: Slideshow::new(
-            options.slideshow.is_some(),
-            options.slideshow.unwrap_or(options.delay),
-        ),
-        player: None,
-        drawn: true,
-        minimized: None,
-        count: None,
-        mods: [false; 3],
-        press: None,
-        pointer: [0.0; 2],
-        in_grid: options.thumbnails,
-        grid,
-        marking: None,
-        clicked: None,
-        wheel: 0.0,
-        pick: false,
-        quit: false,
-        panel: Panel::default(),
-        scripts: Scripts::default(),
-        about: About::default(),
-        watch: Watch::default(),
-        look_at: Instant::now(),
-        again: false,
-        error: None,
-        options: options.clone(),
-    };
+    let mut app = App::new(&options, event_loop.create_proxy(), loader, text);
     for problem in &options.problems {
         app.warn(problem.clone());
     }
@@ -300,6 +243,68 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
 }
 
 impl App {
+    /// The state at the start, with the first file listed if it is known.
+    fn new(options: &Options, proxy: EventLoopProxy<Event>, loader: Loader, text: Text) -> Self {
+        let mut grid = Grid::default();
+        grid.level = options.level;
+        grid.arrange([1.0; 2], 1.0, 0, 0);
+
+        // The first file need not wait for the scan.
+        let first = options.files.first().filter(|f| !is_dir(f, options));
+        let first = first.filter(|_| !options.stdin && options.start.is_none());
+        App {
+            proxy,
+            list: List::new(first.cloned().into_iter().collect()),
+            loader,
+            oldest: 0,
+            status: Status::Loading,
+            moved: true,
+            listed: false,
+            stop: Arc::default(),
+            asked: false,
+            opened: false,
+            gfx: None,
+            visible: false,
+            view: None,
+            fitted: (0, 0),
+            look: Look {
+                anti_alias: options.anti_alias,
+                checkerboard: options.checkerboard,
+                tone: [options.gamma, 0, 0],
+            },
+            text,
+            show_bar: options.bar,
+            shown: Shown::default(),
+            notice: None,
+            slideshow: Slideshow::new(
+                options.slideshow.is_some(),
+                options.slideshow.unwrap_or(options.delay),
+            ),
+            player: None,
+            drawn: true,
+            minimized: None,
+            count: None,
+            mods: [false; 3],
+            press: None,
+            pointer: [0.0; 2],
+            in_grid: options.thumbnails,
+            grid,
+            marking: None,
+            clicked: None,
+            wheel: 0.0,
+            pick: false,
+            quit: false,
+            panel: Panel::default(),
+            scripts: Scripts::default(),
+            about: About::default(),
+            watch: Watch::default(),
+            look_at: Instant::now(),
+            again: false,
+            error: None,
+            options: options.clone(),
+        }
+    }
+
     /// Shows the current file, now if it is in memory and otherwise when decoded.
     fn load(&mut self) {
         let Some(path) = self.list.current().map(Path::to_path_buf) else {

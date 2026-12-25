@@ -20,7 +20,7 @@ xkeysym = "0.2.1"
 
 [profile.release]
 lto = "thin"
-opt-level = "z"
+opt-level = 3
 codegen-units = 1
 panic = "unwind"
 strip = true
