@@ -67,6 +67,10 @@ impl Gfx {
             .with_visible(false)
             .with_fullscreen(o.fullscreen.then_some(Fullscreen::Borderless(None)));
         let attributes = place(attributes, event_loop, &o.geometry);
+        let attributes = match o.embed {
+            Some(id) => attributes.with_embed_parent_window(id),
+            None => attributes,
+        };
         let attributes = WindowAttributesExtX11::with_name(attributes, "goz", &o.name);
         let attributes = WindowAttributesExtWayland::with_name(attributes, &o.name, "goz");
         let (window, config) = DisplayBuilder::new()

@@ -2,13 +2,16 @@
 
 use crate::{
     app::App,
+    bindings::{Action, IMAGE, MOUSE, THUMBS, key_name, with_mods},
+    overlay::Topic,
     view::{self, Fit},
+    watch,
 };
 use std::time::Instant;
 use winit::{
-    event::MouseButton,
-    event_loop::ActiveEventLoop,
-    keyboard::{Key, NamedKey},
+    event::{KeyEvent, MouseButton},
+    keyboard::KeyLocation,
+    platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::Fullscreen,
 };
 
@@ -22,73 +25,91 @@ pub struct Press {
 }
 
 impl App {
-    pub fn key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
-        if let Key::Character(c) = key
-            && let Ok(digit) = c.parse::<u32>()
-            && !self.ctrl
-        {
+    /// The section of the settings with the keys in use.
+    pub fn keys(&self) -> &'static str {
+        if self.in_grid { THUMBS } else { IMAGE }
+    }
+
+    pub fn key(&mut self, event: &KeyEvent) {
+        let plain = event.key_without_modifiers();
+        let name = |keypad| key_name(&event.logical_key, &plain, keypad, self.mods);
+        // Modifier presses are keys too, and must not use up the count.
+        let Some(key) = name(event.location == KeyLocation::Numpad) else {
+            return;
+        };
+        if self.scripts.prefix {
+            // Ctrl-x still held down is not the key to send.
+            if !event.repeat {
+                self.scripts.prefix = false;
+                if key != "Escape" {
+                    self.send_key(&key);
+                }
+            }
+        } else if let Ok(digit) = key.trim_start_matches("KP_").parse::<u32>() {
             let count = self.count.unwrap_or(0);
             self.count = Some(count.saturating_mul(10).saturating_add(digit));
-            self.refresh();
-            return;
-        }
-        let key = match key {
-            Key::Named(NamedKey::ArrowLeft) => "h",
-            Key::Named(NamedKey::ArrowDown) => "j",
-            Key::Named(NamedKey::ArrowUp) => "k",
-            Key::Named(NamedKey::ArrowRight) => "l",
-            Key::Named(NamedKey::Space) if self.ctrl => "a",
-            Key::Named(NamedKey::Space) => "n",
-            Key::Named(NamedKey::Backspace) => "p",
-            Key::Named(NamedKey::Escape) => "",
-            Key::Named(NamedKey::Enter) => "\r",
-            Key::Character(c) => c.as_str(),
-            // Modifier presses are keys too, and must not use up the count.
-            _ => return,
-        };
-        let count = self.count.take();
-        match (self.ctrl, key) {
-            (false, "q") => event_loop.exit(),
-            (false, "Q") => {
-                self.pick = true;
-                event_loop.exit();
-            }
-            (false, "\r") => self.switch(),
-            _ => {
-                let _ = self.in_grid && self.grid_key(key, count)
-                    || self.browse(key, count)
-                    || self.mark(key)
-                    || self.change_look(key, count)
-                    || self.in_grid
-                    || self.play(key, count)
-                    || self.move_view(key, count.map(f64::from));
+        } else {
+            let bound = |key: &str| self.options.keys.find(self.keys(), key);
+            let action = bound(&key).or_else(|| bound(&name(false)?));
+            let count = self.count.take();
+            let busy = count.is_some() || self.panel.open.is_some();
+            if key == "Escape" && busy {
+                self.panel.open = None;
+            } else if let Some(action) = action {
+                self.act(action, count);
             }
         }
         self.refresh();
     }
 
-    /// Handles keys that change the file. Returns false for other keys.
-    fn browse(&mut self, key: &str, count: Option<u32>) -> bool {
+    fn act(&mut self, action: Action, count: Option<u32>) {
+        match action {
+            "quit" => self.quit = true,
+            "pick-and-quit" => (self.quit, self.pick) = (true, true),
+            "switch-mode" => self.switch(),
+            "help" => self.panel.toggle(Topic::Help),
+            "info" => self.panel.toggle(Topic::Info),
+            "key-handler" => match self.scripts.unwritten {
+                Some(_) => self.warn("key-handler is still running".into()),
+                None => self.scripts.prefix = true,
+            },
+            _ => {
+                let _ = self.in_grid && self.grid_key(action, count)
+                    || self.browse(action, count)
+                    || self.mark(action)
+                    || self.change_look(action, count)
+                    || self.in_grid
+                    || self.play(action, count)
+                    || self.move_view(action, count.map(f64::from));
+            }
+        }
+    }
+
+    /// Handles actions that change the file. Returns false for others.
+    fn browse(&mut self, action: Action, count: Option<u32>) -> bool {
         let steps = count.unwrap_or(1) as isize;
         let number = |default| count.map_or(default, |n| (n as usize).saturating_sub(1));
         let before = self.list.number();
-        match (self.ctrl, key) {
-            (false, "n") => self.list.step(steps),
-            (false, "p") => self.list.step(-steps),
-            (false, "]") => self.list.step(steps.saturating_mul(10)),
-            (false, "[") => self.list.step(steps.saturating_mul(-10)),
-            (false, "N") => self.list.step_marked(steps),
-            (false, "P") => self.list.step_marked(-steps),
-            (false, "g") => self.list.go(0),
-            (false, "G") => self.list.go(number(usize::MAX)),
-            (true, "6") => self.list.go_previous(),
-            (false, "D") => {
+        match action {
+            "next" => self.list.step(steps),
+            "previous" => self.list.step(-steps),
+            "next-10" => self.list.step(steps.saturating_mul(10)),
+            "previous-10" => self.list.step(steps.saturating_mul(-10)),
+            "next-marked" => self.list.step_marked(steps),
+            "previous-marked" => self.list.step_marked(-steps),
+            "first" => self.list.go(0),
+            "last" => self.list.go(number(usize::MAX)),
+            "last-viewed" => self.list.go_previous(),
+            "remove" => {
                 self.list.remove();
                 self.moved = true;
             }
-            (false, "r") => {
+            "reload" => {
                 let path = self.list.current();
                 self.oldest = self.loader.forget(|key| Some(&*key.0) == path);
+                if path.is_some_and(|path| watch::stamp(path).is_none()) {
+                    self.list.remove();
+                }
                 self.moved = true;
             }
             _ => return false,
@@ -97,42 +118,42 @@ impl App {
         true
     }
 
-    fn mark(&mut self, key: &str) -> bool {
-        match (self.ctrl, key) {
-            (false, "m") => self.list.toggle_mark(),
-            (false, "M") => self.list.mark_range(),
-            (true, "m") => self.list.invert_marks(),
-            (true, "u") => self.list.clear_marks(),
+    fn mark(&mut self, action: Action) -> bool {
+        match action {
+            "mark" => self.list.toggle_mark(),
+            "mark-range" => self.list.mark_range(),
+            "invert-marks" => self.list.invert_marks(),
+            "clear-marks" => self.list.clear_marks(),
             _ => return false,
         }
         true
     }
 
-    /// Handles keys that change the look of every image, and the slideshow.
-    fn change_look(&mut self, key: &str, count: Option<u32>) -> bool {
+    /// Handles actions that change the look of every image, and the slideshow.
+    fn change_look(&mut self, action: Action, count: Option<u32>) -> bool {
         let steps = count.unwrap_or(1).min(64) as i32;
-        match (self.ctrl, key) {
-            (false, "{") => self.tone(0, -steps),
-            (false, "}") => self.tone(0, steps),
-            (true, "g") => self.look.tone[0] = 0,
-            (true, "[") => self.tone(1, -steps),
-            (true, "]") => self.tone(1, steps),
-            (false, "(") => self.tone(2, -steps),
-            (false, ")") => self.tone(2, steps),
-            (false, "a") => self.look.anti_alias ^= true,
-            (false, "A") => self.look.checkerboard ^= true,
-            (false, "f") => {
+        match action {
+            "gamma-down" => self.tone(0, -steps),
+            "gamma-up" => self.tone(0, steps),
+            "gamma-reset" => self.look.tone[0] = 0,
+            "brightness-down" => self.tone(1, -steps),
+            "brightness-up" => self.tone(1, steps),
+            "contrast-down" => self.tone(2, -steps),
+            "contrast-up" => self.tone(2, steps),
+            "anti-alias" => self.look.anti_alias ^= true,
+            "checkerboard" => self.look.checkerboard ^= true,
+            "fullscreen" => {
                 if let Some(gfx) = &self.gfx {
                     let full = gfx.window.fullscreen().is_none();
                     let full = full.then_some(Fullscreen::Borderless(None));
                     gfx.window.set_fullscreen(full);
                 }
             }
-            (false, "b") => {
+            "bar" => {
                 self.show_bar ^= true;
                 self.resized();
             }
-            (false, "s") => {
+            "slideshow" => {
                 self.slideshow.toggle(count);
                 if !self.waiting() {
                     self.slideshow.shown(Instant::now());
@@ -148,58 +169,56 @@ impl App {
         *tone = (*tone + by).clamp(-32, 32);
     }
 
-    fn play(&mut self, key: &str, count: Option<u32>) -> bool {
+    fn play(&mut self, action: Action, count: Option<u32>) -> bool {
         let Some(player) = &mut self.player else {
             return false;
         };
         let steps = count.unwrap_or(1) as isize;
-        match (self.ctrl, key) {
-            (true, "a") => player.toggle(Instant::now()),
-            (true, "n") => player.step(steps),
-            (true, "p") => player.step(-steps),
+        match action {
+            "play" => player.toggle(Instant::now()),
+            "next-frame" => player.step(steps),
+            "previous-frame" => player.step(-steps),
             _ => return false,
         }
         true
     }
 
-    fn move_view(&mut self, key: &str, count: Option<f64>) -> bool {
+    fn move_view(&mut self, action: Action, count: Option<f64>) -> bool {
         let Some(view) = &mut self.view else {
             return false;
         };
         let steps = count.unwrap_or(1.0);
         let center = view.center();
-        let [dx, dy] = view.win.map(|w| {
-            if self.ctrl {
-                w * steps
-            } else {
-                count.unwrap_or(w / 5.0)
-            }
-        });
+        let [dx, dy] = view.win.map(|w| count.unwrap_or(w / 5.0));
+        let [w, h] = view.win.map(|w| w * steps);
         const EDGE: f64 = f64::INFINITY;
-        match (self.ctrl, key) {
-            (_, "h") => view.pan(dx, 0.0),
-            (_, "j") => view.pan(0.0, -dy),
-            (_, "k") => view.pan(0.0, dy),
-            (_, "l") => view.pan(-dx, 0.0),
-            (true, _) => return false,
-            (_, "+") => view.zoom_step(steps, center),
-            (_, "-") => view.zoom_step(-steps, center),
-            (_, "=") => view.zoom_to(count.unwrap_or(100.0) / 100.0, center),
-            (_, "w") => view.set_fit(Fit::Down),
-            (_, "W") => view.set_fit(Fit::Whole),
-            (_, "F") => view.set_fit(Fit::Fill),
-            (_, "e") => view.set_fit(Fit::Width),
-            (_, "E") => view.set_fit(Fit::Height),
-            (_, "z") => view.recenter(),
-            (_, "H") => view.pan(EDGE, 0.0),
-            (_, "J") => view.pan(0.0, -EDGE),
-            (_, "K") => view.pan(0.0, EDGE),
-            (_, "L") => view.pan(-EDGE, 0.0),
-            (_, "<") => view.turn(view::LEFT),
-            (_, ">") => view.turn(view::RIGHT),
-            (_, "?") => view.turn(view::HALF),
-            (_, "|") => view.turn(view::MIRROR),
-            (_, "_") => view.turn(view::FLIP),
+        match action {
+            "left" => view.pan(dx, 0.0),
+            "down" => view.pan(0.0, -dy),
+            "up" => view.pan(0.0, dy),
+            "right" => view.pan(-dx, 0.0),
+            "screen-left" => view.pan(w, 0.0),
+            "screen-down" => view.pan(0.0, -h),
+            "screen-up" => view.pan(0.0, h),
+            "screen-right" => view.pan(-w, 0.0),
+            "zoom-in" => view.zoom_step(steps, center),
+            "zoom-out" => view.zoom_step(-steps, center),
+            "zoom-100" => view.zoom_to(count.unwrap_or(100.0) / 100.0, center),
+            "fit-down" => view.set_fit(Fit::Down),
+            "fit-whole" => view.set_fit(Fit::Whole),
+            "fit-fill" => view.set_fit(Fit::Fill),
+            "fit-width" => view.set_fit(Fit::Width),
+            "fit-height" => view.set_fit(Fit::Height),
+            "center" => view.recenter(),
+            "edge-left" => view.pan(EDGE, 0.0),
+            "edge-down" => view.pan(0.0, -EDGE),
+            "edge-up" => view.pan(0.0, EDGE),
+            "edge-right" => view.pan(-EDGE, 0.0),
+            "turn-left" => view.turn(view::LEFT),
+            "turn-right" => view.turn(view::RIGHT),
+            "turn-around" => view.turn(view::HALF),
+            "mirror" => view.turn(view::MIRROR),
+            "flip" => view.turn(view::FLIP),
             _ => return false,
         }
         true
@@ -222,7 +241,19 @@ impl App {
         }
     }
 
+    /// The action that the settings give to a button, with the modifiers held.
+    fn bound(&self, button: &str) -> Option<Action> {
+        let name = with_mods(self.mods, button);
+        self.options.keys.find(MOUSE, &name)
+    }
+
     pub fn pressed(&mut self, button: MouseButton) {
+        // The settings use the names of winit.
+        if let Some(action) = self.bound(&format!("{button:?}").to_lowercase()) {
+            let count = self.count.take();
+            self.act(action, count);
+            return self.refresh();
+        }
         match (self.in_grid, button) {
             (false, MouseButton::Left) => {
                 self.press = Some(Press {
@@ -243,14 +274,35 @@ impl App {
             self.marking = None;
             return;
         }
-        let click = self.press.take().is_some_and(|p| !p.dragged) && !self.ctrl;
+        let click = self.press.take().is_some_and(|p| !p.dragged) && !self.mods[0];
         if let (true, Some(gfx)) = (click, &self.gfx) {
             let x = self.pointer[0] / gfx.size()[0];
             if x < 1.0 / 3.0 {
-                self.browse("p", None);
+                self.browse("previous", None);
             } else if x > 2.0 / 3.0 {
-                self.browse("n", None);
+                self.browse("next", None);
             }
         }
+    }
+
+    pub fn wheel(&mut self, steps: f64) {
+        let name = if steps > 0.0 {
+            "wheel-up"
+        } else {
+            "wheel-down"
+        };
+        if let Some(action) = self.bound(name) {
+            // Touchpads send small parts of a step.
+            self.wheel += steps;
+            if self.wheel.abs() >= 1.0 {
+                self.wheel = 0.0;
+                self.act(action, None);
+            }
+        } else if self.in_grid {
+            self.grid_wheel(steps);
+        } else if let Some(view) = &mut self.view {
+            view.zoom_step(steps, self.pointer);
+        }
+        self.refresh();
     }
 }

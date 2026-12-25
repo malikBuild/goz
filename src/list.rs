@@ -1,6 +1,7 @@
 //! The files to browse, their marks, and the position among them.
 
 use std::{
+    collections::HashSet,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -104,11 +105,25 @@ impl List {
 
     /// Takes the current file off the list; the next one becomes current.
     pub fn remove(&mut self) {
-        if self.at < self.files.len() {
-            self.files.remove(self.at);
+        self.remove_at(self.at);
+    }
+
+    /// Takes files off the list that are gone.
+    pub fn forget(&mut self, gone: &HashSet<PathBuf>) {
+        for index in (0..self.files.len()).rev() {
+            if gone.contains(&self.files[index].path) {
+                self.remove_at(index);
+            }
         }
-        for index in [&mut self.viewed, &mut self.previous, &mut self.last_mark] {
-            if *index > self.at {
+    }
+
+    fn remove_at(&mut self, at: usize) {
+        if at < self.files.len() {
+            self.files.remove(at);
+        }
+        let others = [&mut self.viewed, &mut self.previous, &mut self.last_mark];
+        for index in others.into_iter().chain([&mut self.at]) {
+            if *index > at {
                 *index -= 1;
             }
         }
@@ -178,16 +193,21 @@ impl List {
         }
     }
 
-    /// Marked paths as they were given, each followed by `end`. With `pick`,
-    /// the current one if none is marked.
-    pub fn marked(&self, end: u8, pick: bool) -> Vec<u8> {
-        let pick = pick && !self.files.iter().any(|f| f.marked);
-        let files = self.files.iter().enumerate();
-        let files = files.filter(|(i, f)| f.marked || pick && *i == self.at);
-        files
-            .flat_map(|(_, f)| f.path.as_os_str().as_bytes().iter().copied().chain([end]))
-            .collect()
+    /// The marked files, or the current one if there are none and `pick` is set.
+    pub fn marked(&self, pick: bool) -> Vec<&Path> {
+        let marked = self.files.iter().filter(|f| f.marked);
+        let marked: Vec<_> = marked.map(|f| f.path.as_path()).collect();
+        match self.current().filter(|_| pick && marked.is_empty()) {
+            Some(current) => vec![current],
+            None => marked,
+        }
     }
+}
+
+/// Paths as they were given, each followed by `end`.
+pub fn lines(paths: &[&Path], end: u8) -> Vec<u8> {
+    let bytes = |path: &&Path| [path.as_os_str().as_bytes(), &[end]].concat();
+    paths.iter().flat_map(bytes).collect()
 }
 
 #[cfg(test)]
@@ -265,13 +285,13 @@ mod tests {
         l.toggle_mark();
         l.replace((1..=5).map(|i| i.to_string().into()).collect());
         assert_eq!((at(&l), l.number(), l.len()), ("3", 3, 5));
-        assert_eq!(l.marked(b'\n', false), b"3\n");
+        assert_eq!(l.marked(false), [Path::new("3")]);
         l.go_previous();
         assert_eq!(at(&l), "3", "nothing else was viewed");
     }
 
     fn marks(l: &List) -> String {
-        String::from_utf8(l.marked(b' ', false)).unwrap()
+        String::from_utf8(lines(&l.marked(false), b' ')).unwrap()
     }
 
     #[test]
@@ -328,13 +348,31 @@ mod tests {
     }
 
     #[test]
+    fn deleted_files_leave_the_list() {
+        let mut l = list(6);
+        for i in [2, 4] {
+            l.go(i);
+            l.view();
+            l.toggle_mark();
+        }
+        l.forget(&["2", "4", "6", "9"].map(PathBuf::from).into());
+        assert_eq!((at(&l), l.number(), &*marks(&l)), ("5", 3, "3 5 "));
+        l.go_previous();
+        assert_eq!(at(&l), "3");
+        l.forget(&["3".into()].into());
+        assert_eq!(at(&l), "5", "the next one follows");
+        l.forget(&["1".into(), "5".into()].into());
+        assert_eq!((l.current(), l.len()), (None, 0));
+    }
+
+    #[test]
     fn prints_paths_as_given() {
         use std::{ffi::OsStr, path::PathBuf};
         let odd = |b: &'static [u8]| PathBuf::from(OsStr::from_bytes(b));
         let mut l = List::new(vec![odd(b"./a\nb"), odd(b"x//\xFF "), "c".into()]);
-        assert_eq!(l.marked(0, false), b"");
-        assert_eq!(l.marked(0, true), b"./a\nb\0");
+        assert_eq!(lines(&l.marked(false), 0), b"");
+        assert_eq!(lines(&l.marked(true), 0), b"./a\nb\0");
         l.invert_marks();
-        assert_eq!(l.marked(0, true), b"./a\nb\0x//\xFF \0c\0");
+        assert_eq!(lines(&l.marked(true), 0), b"./a\nb\0x//\xFF \0c\0");
     }
 }

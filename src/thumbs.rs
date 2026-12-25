@@ -4,6 +4,7 @@ use crate::{
     args::Options,
     decode::{Frame, Picture, decode, guard},
     runner::Runner,
+    scan::home,
 };
 use image::{
     ImageDecoder, ImageEncoder, RgbaImage,
@@ -11,7 +12,6 @@ use image::{
     imageops,
 };
 use std::{
-    env,
     ffi::OsStr,
     fs::{self, DirBuilder, File},
     io::{self, BufReader, ErrorKind, Write},
@@ -43,10 +43,7 @@ pub struct Thumbs {
 
 /// The folder of all cache files.
 pub fn cache_dir() -> Option<PathBuf> {
-    let var = |name| env::var_os(name).map(PathBuf::from);
-    let base = var("XDG_CACHE_HOME").filter(|p| p.is_absolute());
-    let home = || Some(var("HOME")?.join(".cache")).filter(|p| p.is_absolute());
-    Some(base.or_else(home)?.join("goz"))
+    Some(home("XDG_CACHE_HOME", ".cache")?.join("goz"))
 }
 
 /// The name for a path, the same in every version (FNV-1a).
@@ -130,6 +127,15 @@ pub fn clean_cache() -> Result<(), String> {
     clean(&dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+/// Whether `store` was interrupted here more than a day ago.
+fn is_leftover(file: &fs::DirEntry) -> Option<bool> {
+    let name = file.file_name().into_string().ok()?;
+    let (process, count) = name.strip_suffix(".tmp")?.split_once('-')?;
+    let numbers = [process, count].map(|text| text.parse::<u32>().is_ok());
+    let age = file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+    Some(numbers == [true; 2] && age.as_secs() > 24 * 60 * 60)
+}
+
 /// Deletes our own cache files whose source is gone, and nothing else.
 fn clean(dir: &Path) -> io::Result<()> {
     let files = match fs::read_dir(dir) {
@@ -142,20 +148,23 @@ fn clean(dir: &Path) -> io::Result<()> {
         if !file.file_type()?.is_file() {
             continue;
         }
-        let notes = guard(|| Ok(open(&file.path()).map(|(_, notes)| notes)));
-        let Ok(Some(notes)) = notes else { continue };
-        let path = &notes[PATH_AT..];
-        let ours = |side| file.file_name() == *file_name(path, side);
-        // Other errors do not tell whether it exists.
-        let error = fs::symlink_metadata(OsStr::from_bytes(path)).err();
-        let error = error.map(|e| e.kind());
-        let gone = matches!(error, Some(ErrorKind::NotFound | ErrorKind::NotADirectory));
-        if gone && SIDES.into_iter().any(ours) {
-            match fs::remove_file(file.path()) {
-                // Another goz was faster.
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                removed => removed?,
+        if is_leftover(&file) != Some(true) {
+            let notes = guard(|| Ok(open(&file.path()).map(|(_, notes)| notes)));
+            let Ok(Some(notes)) = notes else { continue };
+            let path = &notes[PATH_AT..];
+            let ours = |side| file.file_name() == *file_name(path, side);
+            // Other errors do not tell whether it exists.
+            let error = fs::symlink_metadata(OsStr::from_bytes(path)).err();
+            let error = error.map(|e| e.kind());
+            let gone = matches!(error, Some(ErrorKind::NotFound | ErrorKind::NotADirectory));
+            if !gone || !SIDES.into_iter().any(ours) {
+                continue;
             }
+        }
+        match fs::remove_file(file.path()) {
+            // Another goz was faster.
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            removed => removed?,
         }
     }
     Ok(())
@@ -251,7 +260,7 @@ impl Thumbs {
 mod tests {
     use super::*;
     use image::Rgba;
-    use std::{os::unix::fs::symlink, time::SystemTime};
+    use std::{env, os::unix::fs::symlink, time::SystemTime};
 
     /// A folder with images, and a cache folder next to it that does not exist.
     fn folder(name: &str) -> (PathBuf, PathBuf) {
@@ -426,12 +435,21 @@ mod tests {
         save(&cache.join("photo.png"), [0; 4]);
         fs::rename(&orphan2, outside.join("target")).unwrap();
         symlink(outside.join("target"), &orphan2).unwrap();
+        for name in ["12-0.tmp", "12-1.tmp", "12-2.tmp", "mine-3.tmp", "12.tmp"] {
+            fs::write(cache.join(name), "").unwrap();
+            if name != "12-2.tmp" {
+                set_time(&cache.join(name), 1000);
+            }
+        }
 
         let before = names(&cache);
         clean(&cache).unwrap();
         let after = names(&cache);
         let deleted: Vec<_> = before.iter().filter(|n| !after.contains(n)).collect();
-        assert_eq!(deleted, [name.to_str().unwrap()]);
+        let name = name.to_str().unwrap();
+        assert_eq!(deleted.len(), 3, "{deleted:?}");
+        let is_deleted = |name: &str| deleted.iter().any(|n| *n == name);
+        assert!([name, "12-0.tmp", "12-1.tmp"].into_iter().all(is_deleted));
         assert_eq!(names(&outside).len(), 2);
         assert_eq!(names(&cache.join("sub")).len(), 1);
         assert_eq!(color(&thumbs, &kept, 256), [5, 5, 5, 255]);

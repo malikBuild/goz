@@ -2,39 +2,44 @@
 
 use crate::{
     args::Options,
-    bar::badge,
-    decode::decode,
+    bar::{BROKEN, badge},
+    decode::{About, decode},
     grid::Grid,
     keys::Press,
-    list::List,
+    list::{List, lines},
     loader::{Loaded, Loader, Outcome},
+    overlay::Panel,
     player::{Player, Stream},
     render::Look,
     scan::{Found, is_dir, scan},
+    script::Scripts,
     slideshow::Slideshow,
     status::{Shown, report},
     text::{Text, find_font},
-    thumbmode::SIGNS,
+    thumbmode::signs,
     thumbs::{Thumbs, cache_dir, clean_cache},
     view::View,
+    watch::{PAUSE, Watch, stamp},
     window::Gfx,
 };
 use ab_glyph::FontVec;
 use std::{
     cell::RefCell,
+    collections::HashSet,
+    env,
     error::Error,
     io::{Write, stdin, stdout},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent},
+    event::{ElementState, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    platform::wayland::ActiveEventLoopExtWayland,
+    platform::{wayland::ActiveEventLoopExtWayland, x11::EventLoopBuilderExtX11},
     window::WindowId,
 };
 
@@ -43,7 +48,7 @@ const PATIENCE: Duration = Duration::from_millis(150);
 /// How often to ask whether a minimized window is back.
 const RECHECK: Duration = Duration::from_millis(250);
 
-enum Event {
+pub enum Event {
     Found(Found),
     /// The list is complete.
     Listed,
@@ -51,6 +56,11 @@ enum Event {
     Loaded(Loaded),
     /// An animation has more frames ready.
     Decoded,
+    /// What an info script said, or why it failed. The flag tells that nobody
+    /// wants to know any more.
+    Said(usize, Result<String, String>, Arc<AtomicBool>),
+    /// The files that key-handler changed or deleted, and why it failed.
+    Handled(Vec<PathBuf>, Option<String>),
 }
 
 /// What the window shows for the current file.
@@ -66,7 +76,7 @@ pub enum Status {
 
 pub struct App {
     pub options: Options,
-    proxy: EventLoopProxy<Event>,
+    pub proxy: EventLoopProxy<Event>,
     pub list: List,
     pub loader: Loader,
     /// Results with a lower id predate a reload.
@@ -81,6 +91,8 @@ pub struct App {
     pub gfx: Option<Gfx>,
     visible: bool,
     pub view: Option<View>,
+    /// The size of the image that the view was made for.
+    fitted: (u32, u32),
     pub look: Look,
     pub text: Text,
     pub show_bar: bool,
@@ -94,7 +106,8 @@ pub struct App {
     /// When to ask again; `None` if the window is not minimized.
     minimized: Option<Instant>,
     pub count: Option<u32>,
-    pub ctrl: bool,
+    /// Control, Alt and Shift.
+    pub mods: [bool; 3],
     pub press: Option<Press>,
     pub pointer: [f64; 2],
     /// Thumbnails are shown, not the image.
@@ -108,6 +121,16 @@ pub struct App {
     pub wheel: f64,
     /// Print the current file if none is marked.
     pub pick: bool,
+    pub quit: bool,
+    pub panel: Panel,
+    pub scripts: Scripts,
+    /// What is known of the image on screen.
+    pub about: About,
+    pub watch: Watch,
+    /// When to look at the file again.
+    look_at: Instant,
+    /// The file on screen is being read again.
+    again: bool,
     error: Option<String>,
 }
 
@@ -138,24 +161,45 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     if options.update_cache {
         return update_cache(&options, &thumbs);
     }
-    let event_loop = EventLoop::<Event>::with_user_event().build()?;
+    let mut builder = EventLoop::<Event>::with_user_event();
+    if options.embed.is_some() {
+        if env::var_os("DISPLAY").is_none() {
+            report(&options, "-e needs X11");
+            return Ok(ExitCode::from(2));
+        }
+        builder.with_x11();
+    }
+    let event_loop = builder.build().map_err(|e| {
+        // It begins with a place in the source of winit.
+        let text = e.to_string();
+        format!("no display: {}", text.split(": ").last().unwrap_or(&text))
+    })?;
     let proxy = event_loop.create_proxy();
     let thumbs = Arc::new(thumbs);
-    let mut grid = Grid::default();
-    grid.arrange([1.0; 2], 1.0, 0, 0);
     let loader = Loader::new(
         move |(path, side), runner| match side {
-            0 => decode(path, runner),
+            0 => {
+                // Taken before decoding, so that a later change is noticed.
+                let stamp = stamp(path);
+                let mut picture = decode(path, runner)?;
+                picture.about.stamp = stamp;
+                Ok(picture)
+            }
             _ => thumbs.get(path, *side, runner).map(|(p, _)| p),
         },
         move |loaded| proxy.send_event(Event::Loaded(loaded)).is_ok(),
     );
 
     let proxy = event_loop.create_proxy();
-    let text = Text::new(move |c| {
+    let font = options.font.as_ref().and_then(|name| find_font(name, 'a'));
+    let text = Text::new(options.style, font, move |c| {
         let proxy = proxy.clone();
-        thread::spawn(move || proxy.send_event(Event::Font(find_font(c))));
+        thread::spawn(move || proxy.send_event(Event::Font(find_font("sans-serif", c))));
     });
+
+    let mut grid = Grid::default();
+    grid.level = options.level;
+    grid.arrange([1.0; 2], 1.0, 0, 0);
 
     // The first file need not wait for the scan.
     let first = options.files.first().filter(|f| !is_dir(f, &options));
@@ -172,6 +216,7 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         gfx: None,
         visible: false,
         view: None,
+        fitted: (0, 0),
         look: Look {
             anti_alias: options.anti_alias,
             checkerboard: options.checkerboard,
@@ -181,12 +226,15 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         show_bar: options.bar,
         shown: Shown::default(),
         notice: None,
-        slideshow: Slideshow::new(options.slideshow),
+        slideshow: Slideshow::new(
+            options.slideshow.is_some(),
+            options.slideshow.unwrap_or(options.delay),
+        ),
         player: None,
         drawn: true,
         minimized: None,
         count: None,
-        ctrl: false,
+        mods: [false; 3],
         press: None,
         pointer: [0.0; 2],
         in_grid: options.thumbnails,
@@ -195,9 +243,19 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         clicked: None,
         wheel: 0.0,
         pick: false,
+        quit: false,
+        panel: Panel::default(),
+        scripts: Scripts::default(),
+        about: About::default(),
+        watch: Watch::default(),
+        look_at: Instant::now(),
+        again: false,
         error: None,
         options: options.clone(),
     };
+    for problem in &options.problems {
+        app.warn(problem.clone());
+    }
     if !app.in_grid {
         app.status = Status::Waiting(Instant::now() + PATIENCE);
         app.load();
@@ -210,12 +268,20 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         send(Event::Listed);
     });
     event_loop.run_app(&mut app)?;
+    // The window must not stay, frozen, for as long as the rest takes. X11
+    // closes it at the very end only, so hide it.
+    if let Some(gfx) = app.gfx.take() {
+        gfx.window.set_visible(false);
+    }
     if app.options.stdout {
-        let end = if app.options.null { 0 } else { b'\n' };
-        let paths = app.list.marked(end, app.pick);
+        let paths = lines(&app.list.marked(app.pick), app.options.end());
         let mut stdout = stdout();
         let written = stdout.write_all(&paths).and_then(|()| stdout.flush());
         written.map_err(|e| format!("stdout: {e}"))?;
+    }
+    if let Some(unwritten) = app.scripts.unwritten {
+        // Half a list could make key-handler act on the wrong files.
+        let _ = unwritten.recv();
     }
     match (app.error, app.status) {
         (Some(e), _) => Err(e.into()),
@@ -249,6 +315,42 @@ impl App {
         self.refresh();
     }
 
+    /// Forgets what is known of files that changed, and shows them anew.
+    pub fn reload(&mut self, files: Vec<PathBuf>) {
+        let (files, gone): (HashSet<_>, HashSet<_>) =
+            files.into_iter().partition(|file| file.exists());
+        if files.is_empty() && gone.is_empty() {
+            return;
+        }
+        let current = self.list.current().map(Path::to_path_buf);
+        self.list.forget(&gone);
+        self.moved |= self.list.current() != current.as_deref();
+        self.oldest = self.loader.forget(|key| files.contains(&key.0));
+        if let Some(gfx) = &mut self.gfx {
+            gfx.renderer.thumbs.retain(|path, _| !files.contains(path));
+        }
+        self.moved |= self.in_grid || self.waiting();
+        if !self.moved {
+            // The old image stays until the new one is ready.
+            self.again |= self.list.current().is_some_and(|path| files.contains(path));
+            self.preload(!self.again);
+        }
+    }
+
+    /// Looks whether another program has changed the current file.
+    fn look(&mut self) {
+        let Some(path) = self.list.current().map(Path::to_path_buf) else {
+            return;
+        };
+        let stamp = stamp(&path);
+        if self.watch.changed(stamp) {
+            match stamp {
+                Some(_) => self.reload(vec![path]),
+                None => self.warn(format!("{}: file is gone", path.display())),
+            }
+        }
+    }
+
     /// Has the current file loaded, unless it is `shown`, and those around it.
     fn preload(&self, shown: bool) {
         let current = self.list.current().map(|path| (path.into(), 0));
@@ -274,6 +376,7 @@ impl App {
 
     /// Places an image of this size in the window.
     fn fit(&mut self, (w, h): (u32, u32)) {
+        self.fitted = (w, h);
         let img = [w, h].map(f64::from);
         match &mut self.view {
             Some(view) => view.set_image(img),
@@ -298,15 +401,35 @@ impl App {
 
     fn show(&mut self, outcome: Outcome) {
         self.preload(true);
-        let Some(gfx) = &mut self.gfx else { return };
+        if self.gfx.is_none() {
+            return;
+        }
         self.moved = false;
+        let again = std::mem::take(&mut self.again);
+        // It may still be half written. Then the old image is better.
+        let problem = match &outcome {
+            Err(e) => Some(e.as_str()),
+            Ok(picture) => picture.incomplete.then_some("incomplete"),
+        };
+        if let (true, Some(problem), Status::Ready { incomplete: false }) =
+            (again, problem, &self.status)
+        {
+            return self.warn(format!("the changed file cannot be shown: {problem}"));
+        }
+        self.scripts.shows += 1;
+        let Some(gfx) = &mut self.gfx else { return };
         let result = outcome.and_then(|picture| {
             gfx.renderer.upload(&picture.frame.image)?;
             Ok(picture)
         });
         match result {
             Ok(picture) => {
-                self.fit(picture.size);
+                // Zoom and place stay if the size does.
+                if !again || self.fitted != picture.size {
+                    self.fit(picture.size);
+                }
+                self.about = picture.about.clone();
+                self.watch.read = self.about.stamp;
                 let incomplete = picture.incomplete;
                 self.status = Status::Ready { incomplete };
                 self.opened = true;
@@ -326,7 +449,10 @@ impl App {
                     Instant::now(),
                 );
             }
-            Err(e) => self.fail(e),
+            Err(e) => {
+                self.watch.read = self.list.current().and_then(stamp);
+                self.fail(e);
+            }
         }
         self.slideshow.shown(Instant::now());
         self.refresh();
@@ -395,15 +521,19 @@ impl App {
         self.minimized = minimized.then(|| Instant::now() + RECHECK);
     }
 
-    fn draw(&self) -> Result<(), Box<dyn Error>> {
+    fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         // On Wayland, drawing is what makes the window appear.
         if let (true, Some(gfx)) = (self.visible, &self.gfx) {
-            let broken = matches!(self.status, Status::Broken(_));
+            let ground = match self.status {
+                Status::Broken(_) => BROKEN,
+                _ => self.options.style.background,
+            };
             let view = self.view.as_ref().filter(|_| !self.in_grid);
             let cells = self.cells();
             gfx.renderer
-                .draw(gfx.size(), view, &cells, &self.look, broken);
+                .draw(gfx.size(), view, &cells, &self.look, ground);
             gfx.present()?;
+            self.panel.drawn(Instant::now());
         }
         Ok(())
     }
@@ -417,7 +547,8 @@ impl ApplicationHandler<Event> for App {
             }
             match Gfx::new(event_loop, &self.options) {
                 Ok(mut gfx) => {
-                    let signs = SIGNS.map(|(sign, color)| badge(&mut self.text, sign, color));
+                    let signs = signs(&self.options.style);
+                    let signs = signs.map(|(sign, color)| badge(&mut self.text, sign, color));
                     let signs = signs.iter().map(|image| gfx.renderer.small(image));
                     gfx.renderer.signs = signs.filter_map(Result::ok).collect();
                     self.gfx = Some(gfx);
@@ -456,6 +587,15 @@ impl ApplicationHandler<Event> for App {
             }
             // The next frame is taken before going to sleep.
             Event::Decoded => {}
+            Event::Said(which, said, cancel) => self.said(which, said, &cancel),
+            Event::Handled(files, problem) => {
+                self.scripts.unwritten = None;
+                self.reload(files);
+                match problem {
+                    Some(problem) => self.warn(format!("key-handler: {problem}")),
+                    None => self.refresh(),
+                }
+            }
             Event::Loaded(l) if self.in_grid => {
                 self.show_thumb(&l.key.0);
                 match l.outcome {
@@ -467,7 +607,7 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Loaded(l) => {
                 let current = l.key.1 == 0 && self.list.current() == Some(&l.key.0);
-                if self.waiting() && l.id >= self.oldest && current {
+                if (self.waiting() || self.again) && l.id >= self.oldest && current {
                     self.show(l.outcome);
                 }
             }
@@ -490,16 +630,16 @@ impl ApplicationHandler<Event> for App {
                 self.resized();
             }
             WindowEvent::ScaleFactorChanged { .. } => self.resized(),
-            WindowEvent::ModifiersChanged(m) => self.ctrl = m.state().control_key(),
+            WindowEvent::ModifiersChanged(m) => {
+                let m = m.state();
+                self.mods = [m.control_key(), m.alt_key(), m.shift_key()];
+            }
             WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        state: ElementState::Pressed,
-                        logical_key,
-                        ..
-                    },
+                event,
+                // Keys that were down before the window had the focus.
+                is_synthetic: false,
                 ..
-            } => self.key(event_loop, &logical_key),
+            } if event.state.is_pressed() => self.key(&event),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button,
@@ -513,12 +653,7 @@ impl ApplicationHandler<Event> for App {
                     // Touchpads report pixels.
                     MouseScrollDelta::PixelDelta(p) => p.y / 50.0,
                 };
-                if self.in_grid {
-                    self.grid_wheel(steps);
-                } else if let Some(view) = &mut self.view {
-                    view.zoom_step(steps, self.pointer);
-                    self.refresh();
-                }
+                self.wheel(steps);
             }
             _ => {}
         }
@@ -538,8 +673,11 @@ impl ApplicationHandler<Event> for App {
         if self.notice.take_if(|n| n.1 <= now).is_some() {
             self.refresh();
         }
+        if self.panel.rests(now) {
+            self.refresh();
+        }
         // A file taken off the list may have been the last one.
-        if self.listed && self.list.len() == 0 {
+        if self.quit || self.listed && self.list.len() == 0 {
             return event_loop.exit();
         }
         if std::mem::take(&mut self.moved) {
@@ -547,11 +685,18 @@ impl ApplicationHandler<Event> for App {
                 self.arrange();
             } else {
                 self.player = None;
+                self.again = false;
                 self.load();
             }
         }
         if self.minimized.is_some_and(|time| time <= now) {
             self.check_minimized();
+        }
+        if self.look_at <= now {
+            self.look_at = now + PAUSE;
+            if !self.moved && !self.in_grid && !self.waiting() {
+                self.look();
+            }
         }
         self.animate();
         // A bad file is fatal only if there is no other to move on to.
@@ -572,6 +717,8 @@ impl ApplicationHandler<Event> for App {
             self.slideshow.due,
             self.notice.as_ref().map(|n| n.1),
             self.minimized.filter(|_| self.player.is_some()),
+            self.panel.due(),
+            (!self.in_grid).then_some(self.look_at),
         ];
         let due = due.into_iter().flatten().min();
         event_loop.set_control_flow(due.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));

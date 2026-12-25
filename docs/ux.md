@@ -77,10 +77,14 @@ A number typed first is the *count* `n`. `Esc` clears it. Without a count, `n` i
 | `a` / `A` | Anti-aliasing / checkerboard for transparency |
 | `s` | Slideshow on/off, or start with `n` seconds |
 
-**Added:** `Esc` cancels count, prefix or help, and otherwise does nothing. `F1` key help is planned for milestone 6.
+**Added:** `Esc` cancels count, prefix or help, and otherwise does nothing. `i` and `F1` open a panel over the image; only one is open at a time.
+
+- **`i` details:** name, position, format, pixels, file size, zoom, frames drawn in the last second ("idle" if none), the frame and rate of an animation, and from Exif the camera, lens, date, exposure, aperture, ISO and focal length. What is unknown is left out, and the GPS position is never shown. It follows the current image and is hidden among thumbnails. Not found: Exif data that a JPEG XL file keeps compressed or after the image.
+- **`F1` help:** the keys in effect for the current mode.
+- If a panel does not fit, the same key turns to the next page, and closes it after the last.
 
 **Reserved for editing tools** (unbound now; pressing one does nothing):
-`i` info, `I` histogram, `o` overview, `c` crop, `C` resize, `S` save as, `u` undo, `y` copy, `/` filter, `t` sort, `F2` rename, `Delete` trash, `Alt-0..5` rating.
+`I` histogram, `o` overview, `c` crop, `C` resize, `S` save as, `u` undo, `y` copy, `/` filter, `t` sort, `F2` rename, `Delete` trash, `Alt-0..5` rating.
 
 ## 4. Mouse
 | Input | Image mode | Thumbnail mode |
@@ -88,7 +92,7 @@ A number typed first is the *count* `n`. `Esc` clears it. Without a count, `n` i
 | Left click | Right third next, left third previous, middle nothing | Select; double-click opens |
 | Left drag | Pan (**added**) | - |
 | Ctrl + left drag | Pan | - |
-| Middle hold | Pan by pointer position | - |
+| Middle hold | Not built: pan by pointer position | - |
 | Right | Thumbnail mode | Toggle mark; drag marks several |
 | Wheel | Zoom, centred on the pointer | Scroll a row; with Ctrl, a page |
 
@@ -113,8 +117,7 @@ Typical filter: `find . -name '*.jxl' -print0 | goz -0iot | xargs -0 ...`
 | Status | Flags |
 |---|---|
 | Kept | `-A -a -b -c -f -G -g -H -h -i -N -n -o -p -q -r -S -s -t -v -Z -z -0`, their long forms, `--bar`, `--no-bar`, `--anti-alias`, `--alpha-layer`, `--assume-files`, `--cache-allow`, `--cache-deny`, `--update-cache` |
-| Not built yet | `-e`, `--config`: exit 2 with a message |
-| X11 only | `-e/--embed`: on Wayland, exit 2 with a clear message |
+| X11 only | `-e/--embed`: uses XWayland if there is one, otherwise exit 2 with a message |
 | Partial on Wayland | `-g`: size is used; position is ignored with a warning |
 | Added | `--config FILE`, `--no-animate`, `--siblings[=no]`. No nsxiv flag is dropped |
 
@@ -134,11 +137,13 @@ Look-up order: `$XDG_CONFIG_HOME/goz/exec/`, then `$XDG_CONFIG_HOME/nsxiv/exec/`
 
 - **Stdin to key-handler:** all marked files if in thumbnail mode with marks; otherwise the current file. Paths are as given, not resolved.
 - **Environment:** `NSXIV_USING_NULL` is `1` with `-0`, otherwise `0`. `GOZ_USING_NULL` has the same value.
-- **Key names:** `[C-][M-][S-]KEY` with X keysym names on X11 **and** Wayland: `comma`, `period`, `slash`, `Delete`. `S-k` becomes `K`; `S-Delete` stays. Shifted symbols send only the resulting name: `exclam`, not `S-1` or `S-exclam`. Plain `Escape` cancels and is never sent.
-- **While it runs:** browsing continues and the bar shows "running key-handler". A second call is refused with a message. Quitting goz leaves the script running.
+- **Key names:** `[C-][M-][S-]KEY` with X keysym names on X11 **and** Wayland: `comma`, `period`, `slash`, `Delete`. `S-k` becomes `K`; `S-Delete` stays. Shifted symbols send only the resulting name: `exclam`, not `S-1` or `S-exclam`. Plain `Escape` cancels and is never sent. Dead keys have no name here and are ignored.
+- **While it runs:** browsing continues and the bar shows "running key-handler". A second call is refused with a message. Quitting goz leaves the script running; goz only stays, without a window, until the script has taken all paths.
 - **Afterwards:** changed files from that call are reloaded with their thumbnails, keeping zoom and position if the size is unchanged. Deleted files leave the list.
 - **Info scripts** never block. A newer image cancels an older script; only its last result is shown.
-- Missing or non-executable script: one notice. Failing script: exit code in the bar, stderr passed through.
+- No `key-handler`, or a script that is not executable: a notice. Failing script: a notice with its exit code; stderr passed through. If an info script printed something, that is shown instead, whatever its exit code, as in nsxiv.
+- `win-title` sets the whole title. The bar shows the output of the other two when they end, with line breaks as spaces. After 2 s they are stopped.
+- Scripts are looked up at each use. `image-info` and `thumb-info` do not run while the bar is hidden.
 
 **Scripts that need edits**
 | Script uses | Change |
@@ -158,13 +163,18 @@ The stock example key-handler needs only the clipboard edit, and only on Wayland
 | Section | Settings |
 |---|---|
 | `[window]` | background, foreground, fullscreen, size |
-| `[bar]` | visible, font, font size, background, foreground |
+| `[bar]` | visible, font, font-size, background, foreground |
 | `[mark]` | foreground |
-| `[view]` | fit mode, anti-alias, checkerboard, animate, siblings, slideshow delay |
-| `[thumbnails]` | size, cache allow/deny |
-| `[memory]` | image cache limit |
+| `[view]` | fit (down, whole, fill, width, height), anti-alias, checkerboard, animate, siblings, slideshow-delay (seconds) |
+| `[thumbnails]` | size, cache-allow, cache-deny |
 | `[keys.image]`, `[keys.thumbnail]`, `[mouse]` | binding = action name, or "none" to unbind |
 
+- Colours are `"#rrggbb"`, sizes `"800x600"`; thumbnails take the next larger of their cell sizes. `font` is a family name; characters it lacks come from other fonts. `[window] foreground` is the frame around the selection. The panels use the colours and font of the bar.
+- **Keys** are the character itself (`"+"`, `K`) or an X keysym name (`Return`, `F5`, `KP_Add`), after `C-`, `M-` (Alt) and `S-` in this order, as in `"C-["`. A name that is not only letters, digits, `-` and `_` needs quotes. Digits are always the count, and `Escape` first closes panels.
+- **Mouse:** `left`, `middle`, `right`, `back`, `forward`, `wheel-up`, `wheel-down`, with the same prefixes. Only what differs from section 4 needs a line. A button set here acts when pressed, and `left` then no longer drags.
+- **Actions in both modes:** `first`, `last`, `switch-mode`, `left`, `down`, `up`, `right`, `screen-down`, `screen-up`, `zoom-in`, `zoom-out`, `mark`, `mark-range`, `invert-marks`, `clear-marks`, `next-marked`, `previous-marked`, `reload`, `remove`, `gamma-down`, `gamma-up`, `gamma-reset`, `brightness-down`, `brightness-up`, `contrast-down`, `contrast-up`, `fullscreen`, `bar`, `key-handler`, `help`, `quit`, `pick-and-quit`.
+- **Only for images:** `next`, `previous`, `next-10`, `previous-10`, `last-viewed`, `screen-left`, `screen-right`, `edge-left`, `edge-down`, `edge-up`, `edge-right`, `center`, `zoom-100`, `fit-down`, `fit-whole`, `fit-fill`, `fit-width`, `fit-height`, `turn-left`, `turn-right`, `turn-around`, `mirror`, `flip`, `play`, `next-frame`, `previous-frame`, `slideshow`, `anti-alias`, `checkerboard`, `info`. **Only for thumbnails:** `reload-all`.
+- Of TOML, tables, strings in `"` without backslashes, numbers and `true` or `false` are read. Anything else counts as a bad value.
 - X resources and nsxiv's compile-time `config.h` are not read; this file replaces both. A bad value gives the line number on stderr and in the bar, and that setting falls back to its default. goz still starts.
 
 ## 10. States
@@ -178,7 +188,7 @@ The stock example key-handler needs only the clipboard edit, and only on Wayland
 | Truncated still image | The decoded part where the format allows it, otherwise the corrupt-file state. The bar says "incomplete" when damage is detected; a JPEG damaged mid-file may go unmarked |
 | Broken animation frame | Never shown in part. Loop the good frames before it, with a notice; if there are none, the corrupt-file state |
 | Over the memory limit | "Too large", with dimensions |
-| File changes on disk | The current file reloads by itself, keeping zoom and position if the size is unchanged. If deleted: "File is gone"; removed on `r` or list refresh |
+| File changes on disk | The current file reloads by itself within about a second, keeping zoom and position if the size is unchanged. A change that cannot be shown, such as a half-written file, leaves the old image with a notice. If deleted: "file is gone", and the image stays; `r` removes it from the list |
 | Empty folder or no input | Message on stderr, no window, exit 1 |
 | The file named cannot be opened | The corrupt-file state above if its folder has other images; otherwise a message on stderr, exit 1 |
 | List emptied by `D` | Exit normally |

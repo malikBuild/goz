@@ -6,7 +6,9 @@ A small, keyboard-driven image viewer in Rust, for Wayland and X11. The command 
 
 <img src="docs/screenshots/thumbnails.png" width="60%" alt="Thumbnails, one selected and one marked with a star">
 
-**Status:** early. It browses images with zoom and pan, plays animations and slideshows, marks files, works in pipes and shows thumbnails. Scripts are planned.
+<img src="docs/screenshots/info.png" width="60%" alt="Details of a file and a photo, drawn over the image">
+
+**Status:** early. It browses images with zoom and pan, plays animations and slideshows, marks files, works in pipes, shows thumbnails and photo details, and runs your scripts.
 
 **Formats:** JPEG XL, PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, QOI, TGA, PNM, Radiance HDR and farbfeld. Animated JPEG XL, GIF, WebP and PNG files play. HDR is shown as standard range.
 
@@ -58,14 +60,49 @@ These follow nsxiv. Type a number first to give a count, such as `200=` for 200%
 | `a` / `A` | Smooth scaling / checkerboard on or off |
 | `Ctrl-a` `Ctrl-Space` | Play / stop an animation |
 | `Ctrl-n` / `Ctrl-p` | Next / previous frame, and pause |
+| `i` | File details, zoom, frames per second and photo (Exif) data; the GPS position is not shown |
+| `F1` | All keys, as they are set now. In a small window the same key turns the page; `Esc` closes it |
+| `Ctrl-x`, then any key | Pass that key to your `key-handler` script |
 | `b` / `f` | Status bar / fullscreen |
 | `q` / `Q` | Quit / quit, and with `-o` print the current file if none is marked |
 
 Among thumbnails, `h` `j` `k` `l` or the arrows select, `Ctrl` with them scrolls a screen up or down, `+` and `-` change the size, `R` reloads all, and the right button marks.
 
+## Settings
+
+All are optional. `~/.config/goz/config.toml`, or the file given with `--config`:
+
+```toml
+[window]
+background = "#1a1a1a"
+size = "1200x800"
+
+[bar]
+font = "DejaVu Sans"
+font-size = 16
+
+[view]
+fit = "whole"
+
+[keys.image]
+"C-s" = "slideshow"
+x = "next"
+s = "none"
+
+[mouse]
+wheel-up = "previous"
+wheel-down = "next"
+```
+
+[All settings and actions](docs/ux.md#9-configuration). A line göz does not understand is reported with its number and skipped. Command-line flags win.
+
+## Scripts
+
+Scripts for nsxiv work unchanged: `key-handler`, `image-info`, `thumb-info` and `win-title`, in `~/.config/goz/exec/` or else `~/.config/nsxiv/exec/`. You can go on browsing while `key-handler` runs. Files it changes are shown anew, and so is the current file whenever another program changes it. [Details](docs/ux.md#8-script-compatibility)
+
 ## Dependencies
 
-göz uses eight libraries directly. The number is how many more each one brings in; many are shared.
+göz uses ten libraries directly. The number is how many more each one brings in; many are shared.
 
 ```mermaid
 graph LR
@@ -78,12 +115,15 @@ graph LR
   goz --> jxl["jxl +14<br/>JPEG XL"]
   goz --> moxcms["moxcms +2<br/>colour profiles"]
   goz --> ab["ab_glyph +3<br/>text"]
+  goz --> exif["kamadak-exif +1<br/>photo details"]
+  goz --> xkeysym["xkeysym +0<br/>key names"]
   gw --> winit
   gw --> glutin
+  winit --> xkeysym
   image --> moxcms
 ```
 
-That is 112 crates in total on Linux, including build tools (0.5.0). See the full tree with `cargo tree -e normal,build`.
+That is 114 crates in total on Linux, including build tools. See the full tree with `cargo tree -e normal,build`.
 
 ## Versions
 

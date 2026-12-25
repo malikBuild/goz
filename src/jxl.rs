@@ -7,7 +7,7 @@ use crate::{
 };
 use image::{RgbaImage, metadata::LoopCount};
 use jxl::api::{
-    AlphaMode, Event, ExtraChannel, JxlColorEncoding, JxlColorProfile, JxlDecoder,
+    AlphaMode, Event, ExtraChannel, JxlAuxBoxType, JxlColorEncoding, JxlColorProfile, JxlDecoder,
     JxlDecoderOptions, JxlOutputBuffer, JxlParallelRunner, JxlPixelFormat, JxlPrimaries,
     ProfileLevel,
 };
@@ -56,6 +56,7 @@ impl Jxl {
         // Profiles apply to straight alpha; it is premultiplied after that.
         options.alpha_mode = AlphaMode::Unpremultiplied;
         options.max_profile_level = ProfileLevel::Main10;
+        options.request_aux_boxes = vec![JxlAuxBoxType::EXIF];
         options.sample_limit = Some(MAX_BYTES as usize / 4);
         let mut decoder = JxlDecoder::new(options);
         match decoder.process(&mut input, None, Some(&mut runner)) {
@@ -94,6 +95,18 @@ impl Jxl {
             started: false,
             finished: false,
         })
+    }
+
+    /// The Exif data, if it comes before the image and is not compressed.
+    pub fn exif(&self) -> Vec<u8> {
+        let boxes = self.decoder.aux_boxes(JxlAuxBoxType::EXIF);
+        let data = boxes.iter().find(|b| !b.is_compressed());
+        // A number tells how far on it starts.
+        let data = data.and_then(|b| {
+            let (skip, data) = b.raw_data().split_first_chunk()?;
+            data.get(u32::from_be_bytes(*skip) as usize..)
+        });
+        data.unwrap_or_default().into()
     }
 
     /// Decodes the next frame. The flag tells that the file ended inside it,

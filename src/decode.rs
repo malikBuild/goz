@@ -1,6 +1,6 @@
 //! Turns a file into upright sRGB frames, or an error message.
 
-use crate::{color, jxl::Jxl, runner::Runner};
+use crate::{color, jxl::Jxl, photo, runner::Runner, watch::Stamp};
 use image::{
     AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits,
     RgbaImage,
@@ -51,6 +51,16 @@ pub struct Picture {
     pub incomplete: bool,
     /// The size of the whole image; the frame of a thumbnail is smaller.
     pub size: (u32, u32),
+    pub about: About,
+}
+
+/// What the info panel says about a file.
+#[derive(Clone, Default)]
+pub struct About {
+    pub format: String,
+    /// What the file was like before it was read. Set by `app`.
+    pub stamp: Stamp,
+    pub notes: photo::Notes,
 }
 
 impl Picture {
@@ -60,6 +70,7 @@ impl Picture {
             frame,
             plays,
             incomplete,
+            about: About::default(),
         }
     }
 
@@ -81,15 +92,31 @@ pub fn decode(path: &Path, runner: Runner) -> Result<Picture, String> {
         if is_jxl(&mut input)? {
             let mut jxl = Jxl::new(input, runner)?;
             let (frame, incomplete) = jxl.next_frame()?.ok_or("no image in the file")?;
-            return Ok(Picture::new(frame, jxl.plays, incomplete));
+            let mut picture = Picture::new(frame, jxl.plays, incomplete);
+            picture.about.format = "JPEG XL".into();
+            picture.about.notes = photo::in_block(jxl.exif());
+            return Ok(picture);
         }
-        if let Some(mut animation) = animation(path, runner.clone())?
-            && let Some(Ok(frame)) = animation.frames.next()
-        {
-            return Ok(Picture::new(frame, Some(animation.plays), false));
+        let format = format(path, &mut input);
+        let animation = animation(path, runner.clone())?;
+        let first = animation.and_then(|mut a| Some((a.frames.next()?.ok()?, a.plays)));
+        let mut picture = match first {
+            Some((frame, plays)) => Picture::new(frame, Some(plays), false),
+            None => still(path, input, format, &runner).map_err(message)?,
+        };
+        picture.about.format = format.map_or(String::new(), |f| format!("{f:?}").to_uppercase());
+        if let Ok(mut input) = open(path, &runner) {
+            picture.about.notes = photo::in_file(&mut input);
         }
-        still(path, input, &runner).map_err(message)
+        Ok(picture)
     })
+}
+
+/// Finds the format by the start of the file, or else by its name.
+fn format(path: &Path, input: &mut Input) -> Option<ImageFormat> {
+    let head = input.fill_buf().ok()?;
+    let known = image::guess_format(head).ok();
+    known.or_else(|| ImageFormat::from_path(path).ok())
 }
 
 /// Opens the frames of an animation, from the first one. `None` for stills.
@@ -246,15 +273,17 @@ impl Seek for Cancellable {
     }
 }
 
-fn still(path: &Path, input: Input, runner: &Runner) -> ImageResult<Picture> {
+fn still(
+    path: &Path,
+    input: Input,
+    format: Option<ImageFormat>,
+    runner: &Runner,
+) -> ImageResult<Picture> {
     let mut limits = limits();
     let mut reader = ImageReader::new(input);
-    // The extension only matters when the content has no known signature.
-    if let Ok(format) = ImageFormat::from_path(path) {
+    if let Some(format) = format {
         reader.set_format(format);
     }
-    let mut reader = reader.with_guessed_format()?;
-    let format = reader.format();
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder()?;
     // Not every backend enforces limits, so check here too.
@@ -407,6 +436,60 @@ mod tests {
                 "{expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn tells_format_and_exif() {
+        let exif = photo::block(&[(exif::Tag::Model, "K-1")], &[]);
+        let expected = [("Camera", "K-1".into()), ("ISO", "200".into())];
+
+        let image = image::RgbImage::new(8, 8);
+        let mut webp = Vec::new();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+        image::ImageEncoder::set_exif_metadata(&mut encoder, exif.clone()).unwrap();
+        image.write_with_encoder(encoder).unwrap();
+
+        // A JPEG with the block after its first marker.
+        let mut jpeg = encode(image, ImageFormat::Jpeg);
+        let length = (exif.len() as u16 + 8).to_be_bytes();
+        let segment = [b"\xFF\xE1", &length[..], b"Exif\0\0", &exif].concat();
+        let plain = jpeg.clone();
+        jpeg.splice(2..2, segment);
+
+        // JPEG XL in a container.
+        let part = |name: &[u8; 4], data: &[&[u8]]| {
+            let data = data.concat();
+            [&(data.len() as u32 + 8).to_be_bytes(), &name[..], &data].concat()
+        };
+        let still = include_bytes!("../testdata/3x3a_srgb_lossless.jxl");
+        let jxl = [
+            part(b"JXL ", &[b"\r\n\x87\n"]),
+            part(b"ftyp", &[b"jxl \0\0\0\0jxl "]),
+            part(b"Exif", &[&[0, 0, 0, 2, 9, 9], &exif]),
+            part(b"jxlc", &[still]),
+        ]
+        .concat();
+
+        for (name, bytes, format, notes) in [
+            ("exif.webp", webp, "WEBP", &expected[..]),
+            ("exif.jpg", jpeg.clone(), "JPEG", &expected),
+            ("exif.jxl", jxl, "JPEG XL", &expected),
+            ("none.jpg", plain, "JPEG", &[]),
+            ("none.jxl", still.to_vec(), "JPEG XL", &[]),
+        ] {
+            let about = decode_bytes(name, &bytes).unwrap().about;
+            assert_eq!(about.format, format);
+            assert_eq!(about.notes, notes, "{name}");
+        }
+        // The image does not depend on it.
+        jpeg[12..12 + exif.len()].fill(0xFF);
+        assert!(
+            decode_bytes("bad.jpg", &jpeg)
+                .unwrap()
+                .about
+                .notes
+                .is_empty()
+        );
     }
 
     #[test]

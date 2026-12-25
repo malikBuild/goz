@@ -132,7 +132,9 @@ impl Queue {
             }
             return false;
         }
-        if outcome.as_ref().map_or(0, |p| p.bytes()) <= self.limit {
+        // A bad file may be a good one by the time it is opened again.
+        let keep = |p: &Arc<Picture>| p.bytes() <= self.limit;
+        if outcome.as_ref().map_or(job.key.1 != 0, keep) {
             self.cache.insert(job.key.clone(), outcome.clone());
         }
         true
@@ -233,6 +235,7 @@ mod tests {
             plays: None,
             incomplete: false,
             size: (bytes / 4, 1),
+            about: Default::default(),
         }))
     }
 
@@ -387,7 +390,10 @@ mod tests {
         let b = q.start().unwrap();
         assert!(b.key == key("b") && !b.preload);
         assert!(q.finish(&b, &failed));
-        assert_eq!(cached(&q), ["b"]);
+        assert!(
+            q.cache.is_empty(),
+            "it may be repaired before the next visit"
+        );
     }
 
     #[test]

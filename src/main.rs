@@ -1,23 +1,29 @@
 mod app;
 mod args;
 mod bar;
+mod bindings;
 mod color;
+mod config;
 mod decode;
 mod grid;
 mod jxl;
 mod keys;
 mod list;
 mod loader;
+mod overlay;
+mod photo;
 mod player;
 mod render;
 mod runner;
 mod scan;
+mod script;
 mod slideshow;
 mod status;
 mod text;
 mod thumbmode;
 mod thumbs;
 mod view;
+mod watch;
 mod window;
 
 use std::{
@@ -42,7 +48,11 @@ fn return_memory() {
 
 fn main() -> ExitCode {
     return_memory();
-    let options = match args::parse(std::env::args_os().skip(1)) {
+    let args = || std::env::args_os().skip(1);
+    // The flags name the settings file, and then count for more than it.
+    let given = args::parse(args(), args::Options::usual());
+    let options = given.and_then(|first| args::parse(args(), config::load(first.config)?));
+    let options = match options {
         Ok(options) => options,
         Err((code, text)) => {
             // Nothing can be done if even this fails.

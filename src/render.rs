@@ -1,7 +1,6 @@
 //! Draws one image as textured quads.
 
 use crate::{
-    bar::BROKEN,
     player::Patch,
     view::{Turn, UPRIGHT, View},
 };
@@ -10,7 +9,6 @@ use image::RgbaImage;
 use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 
 const TILE: u32 = 4096;
-pub const BACKGROUND: [u8; 3] = [26; 3];
 
 const VERTEX: &str = "
 uniform vec4 rect; // x, y, width, height in clip space
@@ -88,8 +86,8 @@ impl Look {
     }
 }
 
-/// An image drawn over everything, pixel for pixel.
-type Overlay = Option<(Texture, [f64; 2])>;
+/// An image drawn over everything, pixel for pixel, and its place.
+type Overlay = Option<(Texture, [f64; 4])>;
 
 /// The size is that of the whole image. `None` for one that cannot be shown.
 pub type Thumb = Option<(Texture, (u32, u32))>;
@@ -102,8 +100,8 @@ pub struct Renderer {
     program: glow::Program,
     tiles: Vec<Tile>,
     size: (u32, u32),
-    bar: Overlay,
-    message: Overlay,
+    /// The message, the bar and the panel.
+    overlays: [Overlay; 3],
     /// What the grid has on screen.
     pub thumbs: HashMap<PathBuf, Thumb>,
     /// See `thumbmode::SIGNS`.
@@ -150,8 +148,7 @@ impl Renderer {
                 program,
                 tiles: Vec::new(),
                 size: (0, 0),
-                bar: None,
-                message: None,
+                overlays: [None, None, None],
                 thumbs: HashMap::new(),
                 signs: Vec::new(),
             })
@@ -305,34 +302,25 @@ impl Renderer {
         Ok(texture)
     }
 
-    /// Shows an image along the bottom edge.
-    pub fn set_bar(&mut self, image: Option<RgbaImage>) {
-        self.bar = self.overlay(image);
+    /// Shows an image, or nothing, as one of the `overlays`.
+    pub fn set_overlay(&mut self, which: usize, image: Option<RgbaImage>, [x, y]: [f64; 2]) {
+        self.overlays[which] = image.and_then(|image| {
+            let (w, h) = image.dimensions();
+            let texture = self.texture(w, h, Some(image.as_raw())).ok()?;
+            Some((texture, [x, y, f64::from(w), f64::from(h)]))
+        });
     }
 
-    /// Shows an image in the middle, in place of a picture.
-    pub fn set_message(&mut self, image: Option<RgbaImage>) {
-        self.message = self.overlay(image);
-    }
-
-    fn overlay(&self, image: Option<RgbaImage>) -> Overlay {
-        let image = image?;
-        let (w, h) = image.dimensions();
-        let texture = self.texture(w, h, Some(image.as_raw())).ok()?;
-        Some((texture, [f64::from(w), f64::from(h)]))
-    }
-
-    /// Fills a window of the given size. The view may leave room at its bottom.
+    /// Fills a window of the given size, with `ground` behind the rest.
     pub fn draw(
         &self,
         [w, h]: [f64; 2],
         view: Option<&View>,
         shapes: &[Shape],
         look: &Look,
-        broken: bool,
+        ground: [u8; 3],
     ) {
         let gl = &self.gl;
-        let ground = if broken { BROKEN } else { BACKGROUND };
         let [r, g, b] = ground.map(|v| f32::from(v) / 255.0);
         let checker = f32::from(u8::from(look.checkerboard));
         let uniform = |name| {
@@ -418,13 +406,8 @@ impl Renderer {
         }
         // SAFETY: the context is current.
         unsafe { gl.uniform_3_f32(uniform("tone").as_ref(), 1.0, 0.0, 1.0) };
-        let bar = self.bar.as_ref().map_or(0.0, |(_, size)| size[1]);
-        if let Some((texture, [mw, mh])) = &self.message {
-            let y = ((h - bar - mh) / 2.0).round();
-            quad(texture, [0.0, y, *mw, *mh], &whole, &UPRIGHT, nearest);
-        }
-        if let Some((texture, [bw, bh])) = &self.bar {
-            quad(texture, [0.0, h - bh, *bw, *bh], &whole, &UPRIGHT, nearest);
+        for (texture, place) in self.overlays.iter().flatten() {
+            quad(texture, *place, &whole, &UPRIGHT, nearest);
         }
     }
 }

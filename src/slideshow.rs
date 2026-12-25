@@ -10,10 +10,11 @@ pub struct Slideshow {
 }
 
 impl Slideshow {
-    pub fn new(delay: Option<Duration>) -> Self {
+    /// Starts at once if `on`.
+    pub fn new(on: bool, delay: Duration) -> Self {
         Slideshow {
-            on: delay.is_some(),
-            delay: delay.unwrap_or(Duration::from_secs(5)),
+            on,
+            delay,
             due: None,
         }
     }
@@ -51,7 +52,7 @@ mod tests {
     fn waits_from_the_moment_an_image_is_shown() {
         let t = Instant::now();
         let ms = Duration::from_millis;
-        let mut s = Slideshow::new(Some(ms(2500)));
+        let mut s = Slideshow::new(true, ms(2500));
         assert_eq!(s.due, None, "nothing shown yet");
         s.shown(t);
         assert!(!s.tick(t + ms(2499)));
@@ -66,7 +67,7 @@ mod tests {
     #[test]
     fn switches_on_and_off() {
         let t = Instant::now();
-        let mut s = Slideshow::new(None);
+        let mut s = Slideshow::new(false, Duration::from_secs(5));
         s.shown(t);
         assert_eq!(s.due, None);
         s.toggle(None);

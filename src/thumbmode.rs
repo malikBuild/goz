@@ -2,9 +2,10 @@
 
 use crate::{
     app::{App, Status},
-    bar::BROKEN,
+    bar::{BROKEN, Style},
+    bindings::Action,
     loader::Outcome,
-    render::{BACKGROUND, Shape},
+    render::Shape,
     thumbs::SIDES,
 };
 use std::{
@@ -18,13 +19,15 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 
 /// The frame of the selected file and the gap inside it, a file that is not
 /// loaded yet, a marked one, and one that cannot be shown.
-pub const SIGNS: [(&str, [u8; 3]); 5] = [
-    ("", [90, 165, 255]),
-    ("", BACKGROUND),
-    ("", [45; 3]),
-    ("*", [200, 70, 20]),
-    ("×", BROKEN),
-];
+pub fn signs(style: &Style) -> [(&'static str, [u8; 3]); 5] {
+    [
+        ("", style.foreground),
+        ("", style.background),
+        ("", style.bar),
+        ("*", style.mark),
+        ("×", BROKEN),
+    ]
+}
 
 impl App {
     /// Goes from the image to the thumbnails, or opens the selected file.
@@ -130,28 +133,26 @@ impl App {
         shapes
     }
 
-    /// Handles the keys of this mode. Returns false for other keys.
-    pub fn grid_key(&mut self, key: &str, count: Option<u32>) -> bool {
+    /// Handles the actions of this mode. Returns false for others.
+    pub fn grid_key(&mut self, action: Action, count: Option<u32>) -> bool {
         let steps = count.unwrap_or(1) as isize;
         let page = steps.saturating_mul(self.grid.rows as isize);
         let at = self.list.number() - 1;
-        let to = match (self.ctrl, key) {
-            (true, "j") => self.grid.scroll(page, at),
-            (true, "k") => self.grid.scroll(-page, at),
-            (false, "h") => at.saturating_add_signed(-steps),
-            (false, "j") => self.grid.step_rows(steps, at),
-            (false, "k") => self.grid.step_rows(-steps, at),
-            (false, "l") => at.saturating_add_signed(steps),
-            (false, "+" | "-") => {
-                self.grid.level += if key == "+" { steps } else { -steps };
+        let to = match action {
+            "screen-down" => self.grid.scroll(page, at),
+            "screen-up" => self.grid.scroll(-page, at),
+            "left" => at.saturating_add_signed(-steps),
+            "down" => self.grid.step_rows(steps, at),
+            "up" => self.grid.step_rows(-steps, at),
+            "right" => at.saturating_add_signed(steps),
+            "zoom-in" | "zoom-out" => {
+                self.grid.level += if action == "zoom-in" { steps } else { -steps };
                 at
             }
-            (false, "R") => {
+            "reload-all" => {
                 self.oldest = self.loader.forget(|_| true);
                 at
             }
-            // These are for the image.
-            (true, "6") | (false, "n" | "p" | "[" | "]" | "a" | "A" | "s") => return true,
             _ => return false,
         };
         self.select(to);
@@ -187,7 +188,7 @@ impl App {
         let rows = self.wheel.trunc();
         self.wheel -= rows;
         let rows = rows as isize
-            * if self.ctrl {
+            * if self.mods[0] {
                 self.grid.rows as isize
             } else {
                 1

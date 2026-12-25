@@ -1,6 +1,6 @@
 [package]
 name = "goz"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 description = "göz: a small, keyboard-driven image viewer"
@@ -12,8 +12,10 @@ glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx
 glutin-winit = { version = "0.5", default-features = false, features = ["egl", "glx", "wayland", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 jxl = { version = "0.8.0", default-features = false, features = ["sse42", "avx", "neon"] }
+kamadak-exif = "0.6.2"
 moxcms = "0.8"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+xkeysym = "0.2.1"
 
 [profile.release]
 lto = "thin"

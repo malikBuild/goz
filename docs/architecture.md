@@ -1,7 +1,7 @@
 # göz architecture
 Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts, slideshow). Binary and crate name: `goz`. Keys, screens, config and command line are covered in the UX design.
 
-**Status:** milestones 1 to 5 are built; the rest is design. Items marked *measured* come from a throwaway test on a 4-core cloud machine; all other numbers are targets or defaults to tune.
+**Status:** milestones 1 to 6 are built. Items marked *measured* come from a throwaway test on a 4-core cloud machine; all other numbers are targets or defaults to tune.
 
 ## 1. Principles
 1. The UI thread never decodes, reads directories, or waits for a script.
@@ -19,7 +19,9 @@ Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts
 | JPEG XL | `jxl 0.8.0` | Used directly: the `image` integration returns one frame only. SSE4.2, AVX and NEON code only: AVX-512 was no faster |
 | Colour | `moxcms 0.8` | Same line `image` uses; 0.9 would compile a second copy |
 | Resize, Exif orientation | `image` | Its `thumbnail` function averages all pixels, and is quick next to decoding |
-| File changes | `notify 9.0` | Reload on change |
+| Exif details | `kamadak-exif 0.6.2` | Brings one small crate; `image` only reads the orientation |
+| Names of keys | `xkeysym 0.2.1` | Used by `winit` anyway |
+| File changes, settings, scripts | none | See sections 7 and 11; the settings use a small part of TOML |
 
 **Own text, not egui.** Each line is drawn on the CPU into an image that the same shader shows; badges in the grid use the same code. *Measured* as additions to our 109 crates and to a small winit program:
 
@@ -49,6 +51,9 @@ bar, text   status bar and messages; drawing text
 grid        layout of thumbnail mode, and movement in it (thumbmode: what the mode shows and does)
 thumbs      thumbnail generation and disk cache
 script      key-handler, info and title scripts
+watch       notices when the current file changes
+config      settings file (bindings: actions, default keys, names of keys)
+overlay     what the panel says, and the count of frames (photo: Exif data)
 ```
 
 The worker queue is a `Mutex` and a `Condvar`, not a channel crate. `window` holds the OpenGL setup. The command line has its own small parser, because grouped short flags with values must work as in nsxiv.
@@ -146,7 +151,9 @@ Freed pixels must also go back to the system. By default glibc raises the size f
 
 *Measured* with software rendering, where textures also use main memory. After 30 and after 200 images it was the same: 147 MB for 2 MP photos (757 before, with a 512 MB cache) and 510 MB for 24 MP ones (716 before). Those 510 MB are 275 for three images, about 120 for the texture and its mipmaps, and the rest for the program and driver. While moving quickly, decodes under way added up to 180 MB. The smallest thumbnails in a 1920x1080 window took 400 MB at first (570 before) and up to 500 while paging (1,240 before); in a 3840x2160 one, 1.2 GB. On a GPU the texture memory should move to the card; not yet tried.
 
-**File changes.** `notify` watches the current file's directory, because editors often save by replacing the file. Events are grouped for 100 ms, then the image reloads with zoom and position kept.
+**File changes.** Every 500 ms the window's own timer compares the modification time, size and inode of the current file with those it had when read. That also finds replaced files, works on network drives and needs no crate, unlike `notify`. A change counts if the next look finds nothing new. The old image stays until the new one is ready, and also if that is incomplete or broken. Zoom and position are kept if the size is the same.
+
+**Frames per second** counts what was drawn in the last second. It never causes drawing, except once when it becomes "idle". *Measured* over the GIF of section 4, the open panel costs less than 1% of a core.
 
 ## 8. Drawing
 - Upload once per frame of content. Zoom, pan, rotate, flip, gamma, brightness and contrast are shader inputs, so they never decode or upload again.
@@ -174,9 +181,10 @@ nsxiv stops responding until `key-handler` exits. göz does not.
 
 - The script runs as a child process, with paths written to stdin from a helper thread.
 - Meanwhile the window redraws and allows viewing. A second script call is refused with a message.
-- On exit, modification times are compared and changed files reload. Deleted files leave the list.
+- On exit, modification times, sizes and inodes are compared and changed files reload. Deleted files leave the list.
 - The argument format, stdin format and `NSXIV_USING_NULL` variable match nsxiv, so existing scripts run unchanged. Scripts that call X11 tools such as `xclip` still need X11 or XWayland.
 - Info and title scripts run in the background, limited to one at a time each. Only the newest result is shown, and one that takes over 2 s is stopped.
+- Their output, up to 4 KB, is read when they end, without waiting for its end: a child of the script may hold it open for long.
 - Paths are passed as raw bytes and never through a shell.
 
 ## 12. Testing

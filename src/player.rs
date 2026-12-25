@@ -328,6 +328,11 @@ impl Player {
         (self.index + 1, self.total)
     }
 
+    /// Frames per second that the file asks for now.
+    pub fn rate(&self) -> f64 {
+        1.0 / self.at.1.as_secs_f64()
+    }
+
     pub fn playing(&self) -> bool {
         self.due.is_some()
     }
@@ -446,6 +451,7 @@ mod tests {
             plays: Some(NonZeroU32::new(plays).map_or(LoopCount::Infinite, LoopCount::Finite)),
             incomplete: false,
             size: (1, 1),
+            about: Default::default(),
         };
         let now = Instant::now();
         (

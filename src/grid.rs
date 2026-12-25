@@ -27,6 +27,12 @@ pub struct Grid {
     corner: [f64; 2],
 }
 
+/// The level whose cells have at least this side, in logical pixels.
+pub fn level(side: f64) -> Option<isize> {
+    let larger = CELLS.iter().position(|&cell| cell >= side)?;
+    (side > 0.0).then_some(larger as isize - 4)
+}
+
 impl Grid {
     /// Fits whole rows into an area, among them the file `at`. Comes before
     /// anything else.
@@ -169,6 +175,14 @@ mod tests {
         assert_eq!(g.at(g.middle(22)), Some(22));
         assert_eq!(g.at(g.middle(23)), None, "past the last file");
         assert_eq!((g.at([1.0, 99.0]), g.at([99.0, 599.0])), (None, None));
+    }
+
+    #[test]
+    fn finds_the_next_larger_cell() {
+        for (side, expected) in [(1.0, -4), (100.0, -1), (160.0, 0), (1024.0, 4)] {
+            assert_eq!(level(side), Some(expected));
+        }
+        assert!([0.0, f64::NAN, 1025.0].iter().all(|&s| level(s).is_none()));
     }
 
     #[test]

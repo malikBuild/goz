@@ -1,6 +1,6 @@
 //! The command line. Flags and their meaning follow nsxiv.
 
-use crate::view::Fit;
+use crate::{bar::Style, bindings::Bindings, view::Fit};
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -10,12 +10,13 @@ use std::{
 
 pub const USAGE: &str = "\
 usage: goz [-abcfHhiopqrtvZ0] [-A FPS] [-G GAMMA] [-g GEOMETRY] [-N NAME] [-n NUM]
-           [-S DELAY] [-s MODE] [-z ZOOM] FILE|DIRECTORY...
+           [-S DELAY] [-s MODE] [-z ZOOM] [-e WINDOW] FILE|DIRECTORY...
 Files:   -i or '-' read paths from stdin    -r  search folders recursively
          -o  print marked paths at exit     -H  include hidden files
          -0  separate paths with NUL        -n  start at an image number
          --siblings[=no], --assume-files
 Window:  -f  fullscreen   -b, --no-bar, --bar   -g WxH+X+Y   -N  app id
+         -e  X11: open inside this window
 View:    -s d|f|F|w|h  fit down, fit, fill, width, height
          -Z  100%   -z PERCENT   -G  gamma, -32 to 32
          --anti-alias[=no], --alpha-layer[=no]
@@ -25,7 +26,7 @@ Thumbs:  -t, --thumbnail[=no]  start with them   -p  keep none on disk
          --cache-allow, --cache-deny DIR:*DIR...  only or never keep those
              of files in a folder; '*' includes the folders inside it
 Playing: -S SECONDS  slideshow   -A  frames per second   -a, --no-animate
-Other:   -q  quiet   -h  help   -v  version
+Other:   --config FILE   -q  quiet   -h  help   -v  version
 ";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -63,6 +64,42 @@ pub struct Options {
     /// Folders to keep thumbnails of, or not to, separated by colons.
     pub cache_rules: Vec<u8>,
     pub cache_deny: bool,
+    /// The settings file, if not the usual one, and what is wrong in it.
+    pub config: Option<PathBuf>,
+    pub problems: Vec<String>,
+    /// The X11 window to open in.
+    pub embed: Option<u32>,
+    // What only the settings file can change.
+    pub style: Style,
+    /// A font family.
+    pub font: Option<String>,
+    /// The delay of a slideshow, unless given with it.
+    pub delay: Duration,
+    /// See `Grid`.
+    pub level: isize,
+    pub keys: Bindings,
+}
+
+impl Options {
+    /// Those in effect without any settings or flags.
+    pub fn usual() -> Self {
+        Options {
+            siblings: true,
+            zoom: 1.0,
+            anti_alias: true,
+            checkerboard: true,
+            animate: true,
+            bar: true,
+            name: "goz".into(),
+            delay: Duration::from_secs(5),
+            ..Default::default()
+        }
+    }
+
+    /// What follows each path in a pipe.
+    pub fn end(&self) -> u8 {
+        if self.null { 0 } else { b'\n' }
+    }
 }
 
 /// Size, and distance from the left and top, or from the right and bottom.
@@ -99,6 +136,8 @@ const FLAGS: &[(&str, u8, Value)] = &[
     ("cache-deny", 0, Required),
     ("class", 0, Required),
     ("clean-cache", b'c', Never),
+    ("config", 0, Required),
+    ("embed", b'e', Required),
     ("framerate", b'A', Required),
     ("fullscreen", b'f', Never),
     ("gamma", b'G', Required),
@@ -123,21 +162,10 @@ const FLAGS: &[(&str, u8, Value)] = &[
     ("version", b'v', Never),
     ("zoom", b'z', Required),
     ("zoom-100", b'Z', Never),
-    // Not supported yet.
-    ("config", 0, Required),
-    ("embed", b'e', Required),
 ];
 
-pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, Stop> {
-    let mut o = Options {
-        zoom: 1.0,
-        anti_alias: true,
-        checkerboard: true,
-        animate: true,
-        bar: true,
-        name: "goz".into(),
-        ..Default::default()
-    };
+/// Applies the command line to earlier settings.
+pub fn parse(args: impl IntoIterator<Item = OsString>, mut o: Options) -> Result<Options, Stop> {
     let mut siblings = None;
     let mut args = args.into_iter();
     let mut only_files = false;
@@ -181,7 +209,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, Stop> 
     }
     // These name exactly the files that are wanted.
     let exact = o.stdin || o.stdout || o.start.is_some();
-    o.siblings = siblings.unwrap_or(!exact);
+    o.siblings = siblings.unwrap_or(o.siblings && !exact);
     let only_clean = o.clean_cache && !o.update_cache;
     if o.files.is_empty() && !o.stdin && !only_clean {
         return Err((1, USAGE.into()));
@@ -220,6 +248,11 @@ fn apply(
             o.cache_rules = value.clone().unwrap_or_default();
         }
         "clean-cache" => o.clean_cache = true,
+        "config" => o.config = value.clone().map(|file| OsString::from_vec(file).into()),
+        "embed" => {
+            let (text, base) = text.strip_prefix("0x").map_or((&*text, 10), |t| (t, 16));
+            o.embed = Some(u32::from_str_radix(text, base).map_err(|_| invalid())?);
+        }
         "class" | "name" => o.name = text.into(),
         "framerate" => {
             let fps: u32 = text.parse().map_err(|_| invalid())?;
@@ -228,7 +261,12 @@ fn apply(
         }
         "fullscreen" => o.fullscreen = true,
         "gamma" => o.gamma = text.parse::<i32>().map_err(|_| invalid())?.clamp(-32, 32),
-        "geometry" => o.geometry = geometry(&text).ok_or_else(invalid)?,
+        "geometry" => {
+            let size = o.geometry.size;
+            o.geometry = geometry(&text).ok_or_else(invalid)?;
+            // The size may come from the settings.
+            o.geometry.size = [0, 1].map(|i| o.geometry.size[i].or(size[i]));
+        }
         "help" => return Err((0, USAGE.into())),
         "hidden" => o.hidden = on,
         "no-animate" => o.animate = false,
@@ -248,13 +286,7 @@ fn apply(
             }
         }
         "siblings" => *siblings = Some(on),
-        "ss-delay" => {
-            let seconds: f64 = text.parse().map_err(|_| invalid())?;
-            if !(0.001..=f64::from(u32::MAX)).contains(&seconds) {
-                return Err(invalid());
-            }
-            o.slideshow = Some(Duration::from_secs_f64(seconds));
-        }
+        "ss-delay" => o.slideshow = Some(seconds(&text).ok_or_else(invalid)?),
         "start-at" => {
             let number: usize = text.parse().map_err(|_| invalid())?;
             o.start = Some(number.checked_sub(1).ok_or_else(invalid)?);
@@ -271,14 +303,21 @@ fn apply(
             }
             (o.fit, o.zoom) = (Fit::Free, f64::from(percent) / 100.0);
         }
-        "zoom-100" => (o.fit, o.zoom) = (Fit::Free, 1.0),
-        _ => return Err(bad(format!("{shown} is not supported yet"))),
+        // The last one, "zoom-100".
+        _ => (o.fit, o.zoom) = (Fit::Free, 1.0),
     }
     Ok(())
 }
 
+/// A delay that makes sense.
+pub fn seconds(text: &str) -> Option<Duration> {
+    let number = text.parse().ok();
+    let sane = number.filter(|n| (0.001..=f64::from(u32::MAX)).contains(n));
+    sane.map(Duration::from_secs_f64)
+}
+
 /// Reads X's `WIDTHxHEIGHT+X+Y`, where every part is optional.
-fn geometry(text: &str) -> Option<Geometry> {
+pub fn geometry(text: &str) -> Option<Geometry> {
     let mut g = Geometry::default();
     let at = text.find(['+', '-']).unwrap_or(text.len());
     let (size, mut place) = text.split_at(at);
@@ -315,7 +354,10 @@ mod tests {
     use super::*;
 
     fn try_parse(line: &str) -> Result<Options, Stop> {
-        parse(line.split_whitespace().map(OsString::from))
+        parse(
+            line.split_whitespace().map(OsString::from),
+            Options::usual(),
+        )
     }
 
     fn ok(line: &str) -> Options {
@@ -357,6 +399,31 @@ mod tests {
     }
 
     #[test]
+    fn flags_count_for_more_than_settings() {
+        let settings = Options {
+            bar: false,
+            fit: Fit::Fill,
+            siblings: false,
+            geometry: geometry("8x7").unwrap(),
+            ..Options::usual()
+        };
+        let with = |line: &str| {
+            let args = line.split(' ').map(OsString::from);
+            parse(args, settings.clone()).unwrap()
+        };
+        let o = with("a");
+        assert!(!o.bar && o.fit == Fit::Fill && !o.siblings);
+        let o = with("--bar -s w --siblings -g 9+5+6 a");
+        assert!(o.bar && o.fit == Fit::Width && o.siblings);
+        assert_eq!(o.geometry.size, [Some(9), Some(7)]);
+        assert_eq!(ok("--config f a").config, Some("f".into()));
+        assert_eq!(
+            (ok("-e 0x1F a").embed, ok("-e7 a").embed),
+            (Some(31), Some(7))
+        );
+    }
+
+    #[test]
     fn siblings_only_for_plain_use() {
         assert!(ok("a").siblings);
         for line in ["-o a", "-i a", "-", "-n 1 a", "--siblings=no a"] {
@@ -369,11 +436,11 @@ mod tests {
     fn odd_file_names_pass_through() {
         for name in [&b"a\nb"[..], b" ", b"\xFF\xFE.png", "ğ ı.png".as_bytes()] {
             let name = OsString::from_vec(name.to_vec());
-            let o = parse([name.clone()]).unwrap();
+            let o = parse([name.clone()], Options::usual()).unwrap();
             assert_eq!(o.files, [PathBuf::from(name)]);
         }
         let flag = OsString::from_vec(b"-\xFF".to_vec());
-        assert_eq!(parse([flag]).unwrap_err().0, 2);
+        assert_eq!(parse([flag], Options::usual()).unwrap_err().0, 2);
     }
 
     #[test]
@@ -393,12 +460,10 @@ mod tests {
             ("--bar=no a", 2),
             ("--siblings=yes a", 2),
             ("-g 0x5 a", 2),
+            ("-e x a", 2),
+            ("--config", 2),
         ] {
             assert_eq!(try_parse(line).unwrap_err().0, code, "{line}");
-        }
-        for line in "-e 5 a|--config f a".split('|') {
-            let (code, text) = try_parse(line).unwrap_err();
-            assert!(code == 2 && text.contains("not supported yet"), "{line}");
         }
     }
 

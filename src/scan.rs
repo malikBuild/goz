@@ -4,6 +4,7 @@ use crate::args::Options;
 use image::ImageFormat;
 use std::{
     cmp::Ordering,
+    env,
     ffi::OsString,
     fs,
     io::{self, Read},
@@ -44,6 +45,15 @@ pub fn scan(o: &Options, stdin: impl Read, found: &impl Fn(Found)) {
         return found(Found::All(files));
     }
     found(Found::All(expand(o.files.clone(), o, found)));
+}
+
+/// A folder of the user, as an environment variable tells, or else in the home
+/// folder.
+pub fn home(variable: &str, usual: &str) -> Option<PathBuf> {
+    let var = |name| env::var_os(name).map(PathBuf::from);
+    let given = var(variable).filter(|path| path.is_absolute());
+    let inside = || Some(var("HOME")?.join(usual)).filter(|path| path.is_absolute());
+    given.or_else(inside)
 }
 
 pub fn is_dir(path: &Path, o: &Options) -> bool {
@@ -190,7 +200,8 @@ mod tests {
 
     fn options(flags: &[&str], files: &[PathBuf]) -> Options {
         let flags = flags.iter().map(OsString::from);
-        crate::args::parse(flags.chain(files.iter().map(OsString::from))).unwrap()
+        let args = flags.chain(files.iter().map(OsString::from));
+        crate::args::parse(args, Options::usual()).unwrap()
     }
 
     #[test]

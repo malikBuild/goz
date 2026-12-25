@@ -1,5 +1,6 @@
 //! Draws lines of text into images.
 
+use crate::bar::Style;
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScaleFont, ScaleFont, point};
 use image::{Rgba, RgbaImage};
 use std::{collections::HashSet, process::Command};
@@ -8,9 +9,10 @@ use std::{collections::HashSet, process::Command};
 const FONT: &[u8] = include_bytes!("../assets/NotoSans-subset.ttf");
 
 pub struct Text {
-    /// The bundled font, then those of the system that characters needed.
+    pub style: Style,
+    /// The usual font, then others for characters that it lacks.
     fonts: Vec<FontArc>,
-    /// No font has these; the bundled font draws a box for them.
+    /// No font has these; the first font draws a box for them.
     hopeless: HashSet<char>,
     asked: Option<char>,
     /// Asks for a font with this character, to be passed to `found`.
@@ -18,10 +20,10 @@ pub struct Text {
 }
 
 /// Asks fontconfig for a font with a character. Slow: not for the UI thread.
-pub fn find_font(c: char) -> Option<FontVec> {
+pub fn find_font(family: &str, c: char) -> Option<FontVec> {
     let output = Command::new("fc-match")
         .args(["-f", "%{index} %{file}"])
-        .arg(format!("sans-serif:charset={:x}", u32::from(c)))
+        .arg(format!("{family}:charset={:x}", u32::from(c)))
         .output()
         .ok()?;
     let output = String::from_utf8(output.stdout).ok()?;
@@ -39,9 +41,12 @@ fn glyph(font: &impl Font, c: char) -> Option<GlyphId> {
 }
 
 impl Text {
-    pub fn new(ask: impl Fn(char) + 'static) -> Self {
+    /// Prefers a font to the bundled one, if given.
+    pub fn new(style: Style, font: Option<FontVec>, ask: impl Fn(char) + 'static) -> Self {
+        let bundled = FontArc::try_from_slice(FONT).expect("the bundled font is valid");
         Text {
-            fonts: vec![FontArc::try_from_slice(FONT).expect("the bundled font is valid")],
+            style,
+            fonts: font.map(Into::into).into_iter().chain([bundled]).collect(),
             hopeless: HashSet::new(),
             asked: None,
             ask: Box::new(ask),
@@ -122,8 +127,9 @@ impl Text {
                         && py >= 0.0
                         && let Some(Rgba(pixel)) = to.get_pixel_mut_checked(px as u32, py as u32)
                     {
-                        for v in &mut pixel[..3] {
-                            *v += ((235.0 - f32::from(*v)) * cover.clamp(0.0, 1.0)) as u8;
+                        for (v, to) in pixel.iter_mut().zip(self.style.text) {
+                            let way = f32::from(to) - f32::from(*v);
+                            *v = (f32::from(*v) + way * cover.clamp(0.0, 1.0)) as u8;
                         }
                     }
                 });
@@ -146,7 +152,7 @@ mod tests {
 
     #[test]
     fn the_bundled_font_has_turkish_and_punctuation() {
-        let mut text = Text::new(|c| panic!("missing {c}"));
+        let mut text = Text::new(Style::default(), None, |c| panic!("missing {c}"));
         for c in "çğıİöşüÇĞIÖŞÜâîûéßñΩЖ…–“”€\u{327}\u{FFFD}".chars() {
             assert!(ink(&mut text, &c.to_string()) > 0, "{c}");
         }
@@ -159,7 +165,7 @@ mod tests {
     fn asks_once_for_other_scripts_and_then_draws_a_box() {
         let asked = Rc::new(RefCell::new(String::new()));
         let log = asked.clone();
-        let mut text = Text::new(move |c| log.borrow_mut().push(c));
+        let mut text = Text::new(Style::default(), None, move |c| log.borrow_mut().push(c));
         let boxes = ink(&mut text, "日本日");
         assert!(boxes > 0);
         text.found(None);
@@ -172,7 +178,7 @@ mod tests {
 
     #[test]
     fn shortens_at_either_end() {
-        let mut text = Text::new(|_| {});
+        let mut text = Text::new(Style::default(), None, |_| {});
         let name = "folder/a long name.png";
         assert_eq!(text.shorten(name, 14.0, 999.0, true), name);
         let end = text.shorten(name, 14.0, 80.0, true);
@@ -185,7 +191,7 @@ mod tests {
 
     #[test]
     fn drawing_outside_is_harmless() {
-        let mut text = Text::new(|_| {});
+        let mut text = Text::new(Style::default(), None, |_| {});
         let mut image = RgbaImage::new(5, 5);
         text.draw(&mut image, "Wide text", 40.0, -20.0, 3.0);
         text.draw(&mut image, "Wide text", 40.0, 2.0, -9.0);
