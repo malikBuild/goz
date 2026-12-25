@@ -20,5 +20,16 @@ xkeysym = "0.2.1"
 
 [profile.release]
 lto = "thin"
+opt-level = "z"
+codegen-units = 1
 panic = "unwind"
 strip = true
+overflow-checks = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+too_many_lines = "warn"
+unreadable_literal = "warn"
