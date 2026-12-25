@@ -1,8 +1,8 @@
 # göz
 
-[![AI:X EXECUTE](https://img.shields.io/badge/AI-EXECUTE-grey?style=flat&logoSize=auto&labelColor=13171f)](https://0rwx.com)
-
 A small, keyboard-driven image viewer in Rust, for Wayland and X11. The command is `goz`; *göz* is Turkish for "eye".
+
+<a href="https://0rwx.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/ai-x-dark.svg"><img src="docs/ai-x-light.svg" height="48" alt="0rwx AI X: made by AI"></picture></a>
 
 <img src="docs/screenshots/image.png" width="49%" alt="An image open in göz"> <img src="docs/screenshots/transparency.png" width="49%" alt="A transparent image over a checkerboard">
 
@@ -26,6 +26,15 @@ cargo build --release
 ```
 
 Opening one file also lists the other images in its folder; `--siblings=no` turns that off. `goz -h` lists all flags, which follow nsxiv.
+
+To make goz the default app for the images it can open, or to undo that and return to the app before it:
+
+```bash
+goz --set-default
+goz --unset-default
+```
+
+If you move the program, run `--set-default` again. Some versions of `xdg-open` cannot start programs whose path has spaces or other special characters.
 
 To pick files, mark them with `m` and quit. `-i` reads paths from stdin, `-o` prints the marked ones, and `-0` separates them with NUL, which is safe for any file name:
 
