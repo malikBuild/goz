@@ -119,9 +119,11 @@ Typical filter: `find . -name '*.jxl' -print0 | goz -0iot | xargs -0 ...`
 | Kept | `-A -a -b -c -f -G -g -H -h -i -N -n -o -p -q -r -S -s -t -v -Z -z -0`, their long forms, `--bar`, `--no-bar`, `--anti-alias`, `--alpha-layer`, `--assume-files`, `--cache-allow`, `--cache-deny`, `--update-cache` |
 | X11 only | `-e/--embed`: uses XWayland if there is one, otherwise exit 2 with a message |
 | Partial on Wayland | `-g`: size is used; position is ignored with a warning |
-| Added | `--config FILE`, `--no-animate`, `--siblings[=no]`. No nsxiv flag is dropped |
+| Added | `--config FILE`, `--no-animate`, `--siblings[=no]`, `--set-default`, `--unset-default`. No nsxiv flag is dropped |
 
 `-p` also stops goz from reading and writing caches. Scripts still run and may write their own files. `--cache-allow` and `--cache-deny` with a folder that does not exist: exit 1, as in nsxiv. `-c` also works with `-p`.
+
+`--set-default` writes `$XDG_DATA_HOME/applications/goz.desktop` and puts goz first in `$XDG_CONFIG_HOME/mimeapps.list` for the types it can open; apps named there stay after it. `--unset-default` takes goz out again, which brings those back, and deletes `goz.desktop` if goz wrote it. The list is then as it was, unless goz was in it before. Both work without a display and must be the only argument, otherwise exit 2; exit 1, with nothing changed, if a file cannot be changed or the path of the program has `=` or `%`, which a desktop entry cannot start.
 
 **Which files are listed:** several files or stdin: exactly those. A directory: its images. One single file: the rest of its folder too, starting at that file. This last rule is off with `-i`, `-o`, `-n`, or `--siblings=no`; `--siblings` turns it on again. Paths from stdin appear as they arrive, before files named on the command line.
 

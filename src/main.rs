@@ -5,6 +5,7 @@ mod bindings;
 mod color;
 mod config;
 mod decode;
+mod desktop;
 mod grid;
 mod jxl;
 mod keys;
@@ -50,8 +51,12 @@ fn main() -> ExitCode {
     return_memory();
     let args = || std::env::args_os().skip(1);
     // The flags name the settings file, and then count for more than it.
-    let given = args::parse(args(), args::Options::usual());
-    let options = given.and_then(|first| args::parse(args(), config::load(first.config)?));
+    let options = match &args().collect::<Vec<_>>()[..] {
+        [only] if only == "--set-default" => Err(desktop::run(true)),
+        [only] if only == "--unset-default" => Err(desktop::run(false)),
+        _ => args::parse(args(), args::Options::usual())
+            .and_then(|first| args::parse(args(), config::load(first.config)?)),
+    };
     let options = match options {
         Ok(options) => options,
         Err((code, text)) => {

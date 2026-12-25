@@ -27,6 +27,15 @@ cargo build --release
 
 Opening one file also lists the other images in its folder; `--siblings=no` turns that off. `goz -h` lists all flags, which follow nsxiv.
 
+To make goz the default app for the images it can open, or to undo that and return to the app before it:
+
+```bash
+goz --set-default
+goz --unset-default
+```
+
+If you move the program, run `--set-default` again. Some versions of `xdg-open` cannot start programs whose path has spaces or other special characters.
+
 To pick files, mark them with `m` and quit. `-i` reads paths from stdin, `-o` prints the marked ones, and `-0` separates them with NUL, which is safe for any file name:
 
 ```bash

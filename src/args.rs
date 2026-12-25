@@ -26,6 +26,8 @@ Thumbs:  -t, --thumbnail[=no]  start with them   -p  keep none on disk
          --cache-allow, --cache-deny DIR:*DIR...  only or never keep those
              of files in a folder; '*' includes the folders inside it
 Playing: -S SECONDS  slideshow   -A  frames per second   -a, --no-animate
+Default: --set-default, --unset-default  make goz the default image app, or
+             undo that, and exit; given alone
 Other:   --config FILE   -q  quiet   -h  help   -v  version
 ";
 
@@ -152,12 +154,14 @@ const FLAGS: &[(&str, u8, Value)] = &[
     ("quiet", b'q', Never),
     ("recursive", b'r', Never),
     ("scale-mode", b's', Required),
+    ("set-default", 0, Never),
     ("siblings", 0, Optional),
     ("ss-delay", b'S', Required),
     ("start-at", b'n', Required),
     ("stdin", b'i', Never),
     ("stdout", b'o', Never),
     ("thumbnail", b't', Optional),
+    ("unset-default", 0, Never),
     ("update-cache", 0, Never),
     ("version", b'v', Never),
     ("zoom", b'z', Required),
@@ -284,6 +288,10 @@ fn apply(
                 "h" => Fit::Height,
                 _ => return Err(invalid()),
             }
+        }
+        // `main` handles these when they are alone.
+        "set-default" | "unset-default" => {
+            return Err(bad(format!("{shown} goes without other arguments")));
         }
         "siblings" => *siblings = Some(on),
         "ss-delay" => o.slideshow = Some(seconds(&text).ok_or_else(invalid)?),
@@ -462,6 +470,8 @@ mod tests {
             ("-g 0x5 a", 2),
             ("-e x a", 2),
             ("--config", 2),
+            ("--set-default a", 2),
+            ("-t --unset-default", 2),
         ] {
             assert_eq!(try_parse(line).unwrap_err().0, code, "{line}");
         }
