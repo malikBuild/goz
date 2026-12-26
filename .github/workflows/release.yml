@@ -21,10 +21,10 @@ concurrency: release-${{ inputs.tag || github.ref_name }} # never publish a tag 
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
+  TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   release:
-    # Oldest runner not being retired; the binary needs glibc 2.35 or newer.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -45,14 +45,33 @@ jobs:
             echo "Only major versions are built on push"
             exit 1
           fi
-      - run: cargo test --release --locked
-      - run: cargo build --release --locked
+      # zig links for glibc 2.17 (2012), so that the binary also runs on old systems.
+      - name: Install zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1 cargo-zigbuild==0.25.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - run: cargo-zigbuild test --release --locked --target "$TARGET.2.17"
+      - run: cargo zigbuild --release --locked --target "$TARGET.2.17"
+      - name: Check that it needs only glibc 2.17
+        shell: bash # adds pipefail
+        run: |
+          needs=$(readelf -dVW "target/$TARGET/release/goz")
+          libs=$(sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' <<< "$needs")
+          newest=$(grep -o 'GLIBC_[0-9.]*' <<< "$needs" | sort -V | tail -n 1)
+          echo "$newest" $libs
+          other=$(grep -vE '^(libc|libm|libdl|libpthread|librt|ld-linux-x86-64)\.so\.[0-9]$' <<< "$libs" || true)
+          [[ -z "$other" && "$(printf '%s\n' "$newest" GLIBC_2.17 | sort -V | tail -n 1)" == GLIBC_2.17 ]]
       - name: Package
         run: |
           name="goz-$TAG-x86_64-linux"
           mkdir "$name"
-          cp target/release/goz README.md LICENSE assets/OFL.txt "$name"
-          .github/third-party.sh > "$name/THIRD-PARTY.txt"
+          cp "target/$TARGET/release/goz" README.md LICENSE assets/OFL.txt "$name"
+          {
+            .github/third-party.sh
+            printf '\n======== LLVM libunwind, linked in by zig ========\n\n'
+            cat "$RUNNER_TEMP"/zig/lib/python3*/site-packages/ziglang/lib/libunwind/LICENSE.TXT
+          } > "$name/THIRD-PARTY.txt"
           cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$name/RUST-LIBRARY.html"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

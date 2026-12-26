@@ -16,7 +16,7 @@ A small, keyboard-driven image viewer in Rust, for Wayland and X11. The command 
 
 ## Build and run
 
-Needs Rust 1.88 or newer and OpenGL drivers.
+Needs Rust 1.88 or newer and OpenGL drivers. For a program that also runs on older systems, see [Versions](#versions).
 
 ```bash
 cargo build --release
@@ -139,7 +139,13 @@ That is 114 crates in total on Linux, including build tools. See the full tree w
 
 ## Versions
 
-Each milestone is `0.N.0`; the finished first version will be `1.0.0`. When CI passes on `main`, it tags a new version from `Cargo.toml`. Major versions also get a Linux x86_64 release (glibc 2.35 or newer). Build any other tag, from v0.6.1 on, with `gh workflow run release.yml -f tag=v0.6.1`.
+Each milestone is `0.N.0`; the finished first version will be `1.0.0`. When CI passes on `main`, it tags a new version from `Cargo.toml`. Major versions also get a Linux x86_64 release. Build any other tag, from v0.6.1 on, with `gh workflow run release.yml -f tag=v0.6.1`.
+
+The download needs glibc 2.17 (2012) or newer, and the system's X11 or Wayland and OpenGL libraries, from about 2017 or newer. It is not fully static, because a static program cannot load those libraries, and the OpenGL driver must match your system. To build it, with [zig](https://ziglang.org) and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) installed:
+
+```bash
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17
+```
 
 ## Design
 
