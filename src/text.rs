@@ -1,9 +1,9 @@
 //! Draws lines of text into images.
 
-use crate::bar::Style;
+use crate::{bar::Style, platform};
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScaleFont, ScaleFont, point};
 use image::{Rgba, RgbaImage};
-use std::{collections::HashSet, process::Command};
+use std::{collections::HashSet, fs};
 
 /// Latin, Greek and Cyrillic. Other scripts come from the system's fonts.
 const FONT: &[u8] = include_bytes!("../assets/NotoSans-subset.ttf");
@@ -19,19 +19,13 @@ pub struct Text {
     ask: Box<dyn Fn(char)>,
 }
 
-/// Asks fontconfig for a font with a character. Slow: not for the UI thread.
+/// Asks the system for a font with a character. Slow: not for the UI thread.
 pub fn find_font(family: &str, c: char) -> Option<FontVec> {
-    let output = Command::new("fc-match")
-        .args(["-f", "%{index} %{file}"])
-        .arg(format!("{family}:charset={:x}", u32::from(c)))
-        .output()
-        .ok()?;
-    let output = String::from_utf8(output.stdout).ok()?;
-    let (index, file) = output.split_once(' ')?;
-    // The upper half of the index chooses a variation.
-    let index = index.parse::<u32>().ok()? & 0xFFFF;
-    let font = FontVec::try_from_vec_and_index(std::fs::read(file).ok()?, index).ok()?;
-    glyph(&font, c).map(|_| font)
+    let load = |(file, index)| {
+        let font = FontVec::try_from_vec_and_index(fs::read(file).ok()?, index).ok()?;
+        glyph(&font, c).map(|_| font)
+    };
+    platform::fonts(family, c).into_iter().find_map(load)
 }
 
 /// The glyph of a character, if it can be drawn. Colour emoji cannot.

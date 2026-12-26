@@ -9,6 +9,7 @@ use crate::{
     list::{List, lines},
     loader::{Loaded, Loader, Outcome},
     overlay::Panel,
+    platform,
     player::{Player, Stream},
     render::Look,
     scan::{Found, is_dir, scan},
@@ -26,7 +27,6 @@ use ab_glyph::FontVec;
 use std::{
     cell::RefCell,
     collections::HashSet,
-    env,
     error::Error,
     io::{Write, stdin, stdout},
     path::{Path, PathBuf},
@@ -42,7 +42,6 @@ use winit::{
     application::ApplicationHandler,
     event::{ElementState, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    platform::{wayland::ActiveEventLoopExtWayland, x11::EventLoopBuilderExtX11},
     window::WindowId,
 };
 
@@ -62,8 +61,10 @@ pub enum Event {
     Decoded,
     /// What an info script said, or why it failed. The flag tells that nobody
     /// wants to know any more.
+    #[cfg(unix)]
     Said(usize, Result<String, String>, Arc<AtomicBool>),
     /// The files that key-handler changed or deleted, and why it failed.
+    #[cfg(unix)]
     Handled(Vec<PathBuf>, Option<String>),
 }
 
@@ -170,12 +171,9 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         return update_cache(&options, &thumbs);
     }
     let mut builder = EventLoop::<Event>::with_user_event();
-    if options.embed.is_some() {
-        if env::var_os("DISPLAY").is_none() {
-            report(&options, "-e needs X11");
-            return Ok(ExitCode::from(2));
-        }
-        builder.with_x11();
+    if options.embed.is_some() && !platform::use_x11(&mut builder) {
+        report(&options, "-e needs X11");
+        return Ok(ExitCode::from(2));
     }
     let event_loop = builder.build().map_err(|e| {
         // It begins with a place in the source of winit.
@@ -593,7 +591,7 @@ impl App {
 impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gfx.is_none() {
-            if event_loop.is_wayland() && self.options.geometry.place != [None; 2] {
+            if platform::is_wayland(event_loop) && self.options.geometry.place != [None; 2] {
                 self.warn("Wayland does not let windows choose their place".into());
             }
             match Gfx::new(event_loop, &self.options) {
@@ -650,7 +648,9 @@ impl ApplicationHandler<Event> for App {
             }
             // The next frame is taken before going to sleep.
             Event::Decoded => {}
+            #[cfg(unix)]
             Event::Said(which, said, cancel) => self.said(which, said, &cancel),
+            #[cfg(unix)]
             Event::Handled(files, problem) => {
                 self.scripts.unwritten = None;
                 self.reload(files);
@@ -686,7 +686,8 @@ impl ApplicationHandler<Event> for App {
                     self.error = Some(e.to_string());
                 }
             }
-            WindowEvent::Resized(_) => {
+            // Windows takes the size away from a minimized window.
+            WindowEvent::Resized(size) if size.width > 0 => {
                 if let Some(gfx) = &self.gfx {
                     gfx.resized();
                 }

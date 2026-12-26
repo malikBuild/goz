@@ -74,6 +74,7 @@ const ACTIONS: &[(Action, &str, &str, &str)] = &[
     ("info", IMAGE, "i", "File and photo details"),
     ("fullscreen", "", "f", "Fullscreen"),
     ("bar", "", "b", "Status bar"),
+    #[cfg(unix)]
     ("key-handler", "", "C-x", "Next key to key-handler"),
     ("help", "", "F1", "This help"),
     ("quit", "", "q", "Quit"),
@@ -163,6 +164,7 @@ pub fn with_mods(mods: [bool; 3], name: &str) -> String {
 }
 
 /// The name that scripts get: `C-bracketleft` in place of `C-[`.
+#[cfg(any(unix, test))]
 pub fn x_name(name: &str) -> String {
     let c = name.chars().next_back().unwrap_or_default();
     match name.strip_suffix(c) {

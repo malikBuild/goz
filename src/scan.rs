@@ -1,14 +1,13 @@
 //! Finds the files to show: from the command line, folders and stdin.
 
-use crate::args::Options;
+use crate::{args::Options, platform};
 use image::ImageFormat;
 use std::{
     cmp::Ordering,
     env,
-    ffi::OsString,
+    ffi::OsStr,
     fs,
     io::{self, Read},
-    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant},
@@ -105,11 +104,14 @@ impl<F: Fn(Found)> Walk<'_, F> {
             if self.stop.load(Relaxed) {
                 return Ok(());
             }
-            let name = entry.file_name();
-            if name.as_encoded_bytes().starts_with(b".") && !self.o.hidden {
+            if !self.o.hidden && platform::is_hidden(&entry) {
                 continue;
             }
-            let path = dir.join(name);
+            let name = entry.file_name();
+            let path = match file.filter(|file| cfg!(windows) && is_named(file, &name)) {
+                Some(file) => file.clone(),
+                None => dir.join(name),
+            };
             // Links to folders are not followed, because they can form loops.
             if self.o.recursive && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 folders.push(path);
@@ -132,9 +134,15 @@ impl<F: Fn(Found)> Walk<'_, F> {
     }
 }
 
+/// Whether a file has this name for Windows, which ignores case.
+fn is_named(file: &Path, name: &OsStr) -> bool {
+    let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
+    file.file_name().map(lower) == Some(lower(name))
+}
+
 /// A folder of the user, as an environment variable tells, or else in the home
 /// folder.
-pub fn home(variable: &str, usual: &str) -> Option<PathBuf> {
+pub fn home([variable, usual]: [&str; 2]) -> Option<PathBuf> {
     let var = |name| env::var_os(name).map(PathBuf::from);
     let given = var(variable).filter(|path| path.is_absolute());
     let inside = || Some(var("HOME")?.join(usual)).filter(|path| path.is_absolute());
@@ -167,8 +175,9 @@ fn read_paths(
             None => continue,
         };
         let batch: Vec<u8> = unfinished.drain(..complete).collect();
-        let paths = batch.split(|&b| b == end).filter(|p| !p.is_empty());
-        let paths: Vec<_> = paths.map(|p| OsString::from_vec(p.into()).into()).collect();
+        let paths = batch.split(|&b| b == end);
+        let paths = paths.map(|path| platform::path(path.into()));
+        let paths: Vec<_> = paths.filter(|p| !p.as_os_str().is_empty()).collect();
         if !paths.is_empty() {
             each(paths);
         }
@@ -188,7 +197,15 @@ fn is_image(path: &Path) -> bool {
 /// Orders names the way people do: ignoring case, and with 2 before 10.
 /// Accented letters follow z, because real collation needs a locale library.
 fn natural(a: &Path, b: &Path) -> Ordering {
-    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let key = |p: &Path| {
+        let text = p.to_string_lossy().to_lowercase();
+        // Both can stand in a path.
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text
+        }
+    };
     let (ka, kb) = (key(a), key(b));
     let (mut x, mut y) = (ka.as_str(), kb.as_str());
     while let (Some(cx), Some(cy)) = (x.chars().next(), y.chars().next()) {
@@ -218,7 +235,7 @@ fn take_number<'a>(s: &mut &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, os::unix::ffi::OsStrExt, slice::from_ref};
+    use std::{cell::RefCell, ffi::OsString, slice::from_ref};
 
     #[test]
     fn natural_order() {
@@ -314,6 +331,7 @@ mod tests {
         fs::create_dir_all(dir.join("5/empty")).unwrap();
         fs::create_dir_all(dir.join(".hidden")).unwrap();
         fs::write(dir.join(".hidden/1.png"), "").unwrap();
+        #[cfg(unix)]
         for (to, link) in [(&dir, "2/loop"), (&dir.join("2"), "3")] {
             std::os::unix::fs::symlink(to, dir.join(link)).unwrap();
         }
@@ -338,12 +356,13 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdin_paths_are_raw_bytes() {
         let names = |flags: &[&str], input: &[u8]| {
             let files = found(&options(flags, &["last".into()]), input).into_iter();
             files
-                .map(|f| f.as_os_str().as_bytes().to_vec())
+                .map(|f| f.as_os_str().as_encoded_bytes().to_vec())
                 .collect::<Vec<_>>()
         };
         let lines = b"a b.png\n\n \xFF\r\nno end\0";
@@ -354,6 +373,32 @@ mod tests {
         let nul = b"a\nb\0\0c";
         assert_eq!(names(&["-i0"], nul), [&b"a\nb"[..], b"c", b"last"]);
         assert_eq!(names(&["-i"], b""), [b"last"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_as_windows_has_them() {
+        let o = options(&["-i", "--assume-files"], &["last".into()]);
+        let files = found(&o, "C:\\ğ ı.png\r\n\r\n\\\\server\\ş\\a.png".as_bytes());
+        let expected = ["C:\\ğ ı.png", "\\\\server\\ş\\a.png", "last"];
+        assert_eq!(files, expected.map(PathBuf::from));
+
+        // Case and slashes differ from what the folder says.
+        let dir = env::temp_dir().join(format!("goz-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["Şub.PNG", "a.png", "z.png"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let given = PathBuf::from(format!("{}/şub.png", dir.display()).replace('\\', "/"));
+        let expected = ["a.png", "z.png", "şub.png"].map(|name| dir.join(name));
+        let files = found(&options(&[], from_ref(&given)), b"");
+        assert_eq!(files, expected);
+        // Paths that differ in slashes are equal, but -o prints them as given.
+        assert_eq!(files[2].as_os_str(), given.as_os_str());
+        let given = PathBuf::from(format!("{}/m.txt", dir.display()).replace('\\', "/"));
+        let expected = ["a.png", "m.txt", "z.png", "Şub.PNG"].map(|name| dir.join(name));
+        assert_eq!(found(&options(&[], &[given]), b""), expected);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

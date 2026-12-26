@@ -1,14 +1,9 @@
 //! The command line. Flags and their meaning follow nsxiv.
 
-use crate::{bar::Style, bindings::Bindings, view::Fit};
-use std::{
-    ffi::OsString,
-    os::unix::ffi::{OsStrExt, OsStringExt},
-    path::PathBuf,
-    time::Duration,
-};
+use crate::{bar::Style, bindings::Bindings, platform, view::Fit};
+use std::{ffi::OsString, path::PathBuf, time::Duration};
 
-pub const USAGE: &str = "\
+const USAGE: &str = "\
 usage: goz [-abcfHhiopqrtvZ0] [-A FPS] [-G GAMMA] [-g GEOMETRY] [-N NAME] [-n NUM]
            [-S DELAY] [-s MODE] [-z ZOOM] [-e WINDOW] FILE|DIRECTORY...
 Files:   -i or '-' read paths from stdin    -r  search folders recursively
@@ -30,6 +25,17 @@ Default: --set-default, --unset-default  make goz the default image app, or
              undo that, and exit; given alone
 Other:   --config FILE   -q  quiet   -h  help   -v  version
 ";
+
+/// The help, without what Windows lacks.
+fn usage() -> String {
+    match USAGE.split_once("Default:") {
+        Some((start, end)) if cfg!(windows) => {
+            let start = start.replace("DIR:*DIR", "DIR;*DIR");
+            start + &end[end.find("Other:").unwrap_or(0)..]
+        }
+        _ => USAGE.into(),
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
@@ -63,7 +69,7 @@ pub struct Options {
     pub private: bool,
     pub clean_cache: bool,
     pub update_cache: bool,
-    /// Folders to keep thumbnails of, or not to, separated by colons.
+    /// Folders to keep thumbnails of, or not to. See `platform::SEPARATOR`.
     pub cache_rules: Vec<u8>,
     pub cache_deny: bool,
     /// The settings file, if not the usual one, and what is wrong in it.
@@ -174,7 +180,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, mut o: Options) -> Result
     let mut args = args.into_iter();
     let mut only_files = false;
     while let Some(arg) = args.next() {
-        let bytes = arg.as_bytes();
+        let bytes = arg.as_encoded_bytes();
         if bytes == b"-" {
             o.stdin = true;
         } else if only_files || !bytes.starts_with(b"-") {
@@ -190,7 +196,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, mut o: Options) -> Result
             let (name, _, takes) = flag.ok_or_else(|| bad(format!("unknown option {shown}")))?;
             match takes {
                 Never if value.is_some() => return Err(bad(format!("{shown} takes no value"))),
-                Required if value.is_none() => value = args.next().map(OsString::into_vec),
+                Required if value.is_none() => {
+                    value = args.next().map(OsString::into_encoded_bytes)
+                }
                 _ => {}
             }
             apply(&mut o, &mut siblings, name, &shown, takes, value)?;
@@ -203,7 +211,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, mut o: Options) -> Result
                 let (name, _, takes) =
                     flag.ok_or_else(|| bad(format!("unknown option {shown}")))?;
                 let value = match takes {
-                    Required if rest.is_empty() => args.next().map(OsString::into_vec),
+                    Required if rest.is_empty() => args.next().map(OsString::into_encoded_bytes),
                     Required => Some(std::mem::take(&mut group).to_vec()),
                     _ => None,
                 };
@@ -216,7 +224,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, mut o: Options) -> Result
     o.siblings = siblings.unwrap_or(o.siblings && !exact);
     let only_clean = o.clean_cache && !o.update_cache;
     if o.files.is_empty() && !o.stdin && !only_clean {
-        return Err((1, USAGE.into()));
+        return Err((1, usage()));
     }
     Ok(o)
 }
@@ -252,7 +260,7 @@ fn apply(
             o.cache_rules = value.clone().unwrap_or_default();
         }
         "clean-cache" => o.clean_cache = true,
-        "config" => o.config = value.clone().map(|file| OsString::from_vec(file).into()),
+        "config" => o.config = value.clone().map(platform::path),
         "embed" => {
             let (text, base) = text.strip_prefix("0x").map_or((&*text, 10), |t| (t, 16));
             o.embed = Some(u32::from_str_radix(text, base).map_err(|_| invalid())?);
@@ -271,7 +279,7 @@ fn apply(
             // The size may come from the settings.
             o.geometry.size = [0, 1].map(|i| o.geometry.size[i].or(size[i]));
         }
-        "help" => return Err((0, USAGE.into())),
+        "help" => return Err((0, usage())),
         "hidden" => o.hidden = on,
         "no-animate" => o.animate = false,
         "no-bar" => o.bar = false,
@@ -444,12 +452,12 @@ mod tests {
     #[test]
     fn odd_file_names_pass_through() {
         for name in [&b"a\nb"[..], b" ", b"\xFF\xFE.png", "ğ ı.png".as_bytes()] {
-            let name = OsString::from_vec(name.to_vec());
+            let name = platform::path(name.to_vec()).into_os_string();
             let o = parse([name.clone()], Options::usual()).unwrap();
             assert_eq!(o.files, [PathBuf::from(name)]);
         }
-        let flag = OsString::from_vec(b"-\xFF".to_vec());
-        assert_eq!(parse([flag], Options::usual()).unwrap_err().0, 2);
+        let flag = platform::path(b"-\xFF".to_vec());
+        assert_eq!(parse([flag.into()], Options::usual()).unwrap_err().0, 2);
     }
 
     #[test]

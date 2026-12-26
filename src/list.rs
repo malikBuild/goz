@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -256,7 +255,7 @@ impl List {
 
 /// Paths as they were given, each followed by `end`.
 pub fn lines(paths: &[&Path], end: u8) -> Vec<u8> {
-    let bytes = |path: &&Path| [path.as_os_str().as_bytes(), &[end]].concat();
+    let bytes = |path: &&Path| [path.as_os_str().as_encoded_bytes(), &[end]].concat();
     paths.iter().flat_map(bytes).collect()
 }
 
@@ -505,10 +504,10 @@ mod tests {
         assert_eq!((l.current(), l.len()), (None, 0));
     }
 
+    #[cfg(unix)]
     #[test]
     fn prints_paths_as_given() {
-        use std::{ffi::OsStr, path::PathBuf};
-        let odd = |b: &'static [u8]| PathBuf::from(OsStr::from_bytes(b));
+        let odd = |b: &[u8]| crate::platform::path(b.into());
         let mut l = List::new(vec![odd(b"./a\nb"), odd(b"x//\xFF "), "c".into()]);
         assert_eq!(lines(&l.marked(false), 0), b"");
         assert_eq!(lines(&l.marked(true), 0), b"./a\nb\0");

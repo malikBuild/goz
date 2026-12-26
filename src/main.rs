@@ -1,3 +1,6 @@
+// Otherwise a double click would open a terminal too. See `platform::prepare`.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod app;
 mod args;
 mod bar;
@@ -5,6 +8,7 @@ mod bindings;
 mod color;
 mod config;
 mod decode;
+#[cfg(unix)]
 mod desktop;
 mod grid;
 mod jxl;
@@ -13,10 +17,14 @@ mod list;
 mod loader;
 mod overlay;
 mod photo;
+#[cfg_attr(unix, path = "unix.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+mod platform;
 mod player;
 mod render;
 mod runner;
 mod scan;
+#[cfg(unix)]
 mod script;
 mod slideshow;
 mod status;
@@ -27,28 +35,16 @@ mod view;
 mod watch;
 mod window;
 
+#[cfg(windows)]
+use platform::{desktop, script};
+
 use std::{
     io::{Write, stderr, stdout},
     process::ExitCode,
 };
 
-/// Has memory for pixels go back to the system as soon as it is freed. By
-/// default glibc begins to hold on to it, for each thread, after the first use.
-fn return_memory() {
-    #[cfg(target_env = "gnu")]
-    {
-        use std::ffi::c_int;
-        unsafe extern "C" {
-            fn mallopt(param: c_int, value: c_int) -> c_int;
-        }
-        const M_MMAP_THRESHOLD: c_int = -3;
-        // SAFETY: this is the function of glibc, and no other thread runs yet.
-        unsafe { mallopt(M_MMAP_THRESHOLD, 256 << 10) };
-    }
-}
-
 fn main() -> ExitCode {
-    return_memory();
+    platform::prepare();
     let args = || std::env::args_os().skip(1);
     // The flags name the settings file, and then count for more than it.
     let options = match &args().collect::<Vec<_>>()[..] {

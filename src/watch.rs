@@ -1,8 +1,8 @@
 //! Notices when the current file changes on disk.
 
+use crate::platform::file_id;
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
     path::Path,
     time::{Duration, SystemTime},
 };
@@ -15,7 +15,7 @@ pub type Stamp = Option<(SystemTime, u64, u64)>;
 
 pub fn stamp(path: &Path) -> Stamp {
     let about = fs::metadata(path).ok()?;
-    Some((about.modified().ok()?, about.len(), about.ino()))
+    Some((about.modified().ok()?, about.len(), file_id(&about)))
 }
 
 #[derive(Default)]
