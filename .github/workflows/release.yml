@@ -59,7 +59,7 @@ jobs:
           needs=$(readelf -dVW "target/$TARGET/release/goz")
           libs=$(sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' <<< "$needs")
           newest=$(grep -o 'GLIBC_[0-9.]*' <<< "$needs" | sort -V | tail -n 1)
-          echo "$newest" $libs
+          echo "$newest" "${libs//$'\n'/ }"
           other=$(grep -vE '^(libc|libm|libdl|libpthread|librt|ld-linux-x86-64)\.so\.[0-9]$' <<< "$libs" || true)
           [[ -z "$other" && "$(printf '%s\n' "$newest" GLIBC_2.17 | sort -V | tail -n 1)" == GLIBC_2.17 ]]
       - name: Package

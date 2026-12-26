@@ -4,6 +4,7 @@ use crate::{
     args::{Geometry, Offset, Options},
     render::Renderer,
 };
+use glow::HasContext;
 use glutin::{
     config::ConfigTemplateBuilder,
     context::{
@@ -101,8 +102,15 @@ impl Gfx {
             let gl = glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s));
             (surface, context, gl)
         };
-        // Without vsync goz still works, so ignore a refusal.
-        let _ = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::MIN));
+        // SAFETY: the context is current.
+        let name = unsafe { gl.get_parameter_string(glow::RENDERER) }.to_lowercase();
+        // Software cannot wait for the screen. On X11, Mesa 18 passes the wish on
+        // to the server, whose late error would then make winit panic.
+        let software = ["llvmpipe", "softpipe", "software"];
+        if !software.iter().any(|kind| name.contains(kind)) {
+            // Without vsync goz still works, so ignore a refusal.
+            let _ = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::MIN));
+        }
         Ok(Gfx {
             renderer: Renderer::new(gl)?,
             surface,

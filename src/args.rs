@@ -333,7 +333,8 @@ pub fn geometry(text: &str) -> Option<Geometry> {
         let (w, h) = size.split_once('x').unwrap_or((size, ""));
         for (side, text) in g.size.iter_mut().zip([w, h]) {
             if !text.is_empty() {
-                *side = Some(text.parse().ok().filter(|&n| n > 0)?);
+                // X11 counts windows in 16 bits.
+                *side = Some(text.parse().ok().filter(|n| (1..=65_535).contains(n))?);
             }
         }
     }
@@ -492,7 +493,7 @@ mod tests {
         ] {
             assert_eq!(geometry(text), Some(Geometry { size, place }), "{text}");
         }
-        for text in ["", "ax5", "5x5+", "1x1+1+1+1", "+é"] {
+        for text in ["", "ax5", "0x5", "65536x5", "5x5+", "1x1+1+1+1", "+é"] {
             assert_eq!(geometry(text), None, "{text}");
         }
     }
