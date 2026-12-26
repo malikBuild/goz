@@ -1,0 +1,42 @@
+# For trying a pull request on a real PC. Temporary: delete this file before merging.
+name: Windows test build
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  WINDOWS: x86_64-pc-windows-gnu
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # These steps are as in release.yml.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          rustup target add "$WINDOWS"
+      - run: cargo build --release --locked --target "$WINDOWS"
+      - name: Package
+        run: |
+          mkdir goz
+          cp "target/$WINDOWS/release/goz.exe" README.md LICENSE assets/OFL.txt goz
+          {
+            .github/third-party.sh "$WINDOWS"
+            printf '\n======== mingw-w64 and GCC runtime, linked in ========\n\n'
+            cat /usr/share/doc/mingw-w64-common/copyright /usr/share/doc/gcc-mingw-w64-base/copyright
+          } > goz/THIRD-PARTY.txt
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" goz/RUST-LIBRARY.html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: goz-windows-test
+          path: goz
+          if-no-files-found: error
+          retention-days: 14
