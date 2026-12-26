@@ -3,7 +3,7 @@
 Command, crate, app id: `goz`. Display name: göz, Turkish for "eye".
 Rule: an nsxiv user's keys, pipes and scripts work unless listed under **Differences**.
 Baseline: the nsxiv(1) man page, checked against nsxiv's source (commit a15c627).
-Windows: no scripts, `key-handler`, `--set-default`, `--unset-default` (exit 2 with a message) or `-e`. Other differences are marked **Windows** below.
+Windows: no scripts, `key-handler`, `--set-default`, `--unset-default` (exit 2 with a message) or `-e`, and `-N` does nothing. Other differences are marked **Windows** below.
 
 ## 1. Modes
 

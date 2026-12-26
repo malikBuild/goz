@@ -45,6 +45,8 @@ jobs:
     needs: check # a Windows minute costs as much as two on Linux
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-gnu # as in a release
     steps:
       - uses: actions/checkout@v7
         with:
@@ -58,8 +60,9 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: cargo-windows-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-windows-${{ steps.rust.outputs.version }}-
+          key: cargo-windows-gnu-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-windows-gnu-${{ steps.rust.outputs.version }}-
+      - run: rustup target add "$env:CARGO_BUILD_TARGET"
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 

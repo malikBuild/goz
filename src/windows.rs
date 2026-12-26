@@ -4,7 +4,7 @@ use crate::args::Options;
 use std::{
     env,
     ffi::c_void,
-    fs::{DirBuilder, DirEntry, Metadata},
+    fs::{DirEntry, Metadata},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -74,9 +74,6 @@ pub fn is_hidden(entry: &DirEntry) -> bool {
             .metadata()
             .is_ok_and(|about| about.file_attributes() & HIDDEN != 0)
 }
-
-/// They are, in the folder of the user.
-pub fn keep_private(_: &mut DirBuilder) {}
 
 /// The font of a file, with or without its ending, or else those of Windows.
 pub fn fonts(family: &str, _: char) -> Vec<(PathBuf, u32)> {

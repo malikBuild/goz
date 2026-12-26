@@ -4,11 +4,8 @@ use crate::args::Options;
 use std::{
     env,
     ffi::OsString,
-    fs::{DirBuilder, DirEntry, Metadata},
-    os::unix::{
-        ffi::OsStringExt,
-        fs::{DirBuilderExt, MetadataExt},
-    },
+    fs::{DirEntry, Metadata},
+    os::unix::{ffi::OsStringExt, fs::MetadataExt},
     path::PathBuf,
     process::Command,
 };
@@ -54,11 +51,6 @@ pub fn file_id(about: &Metadata) -> u64 {
 
 pub fn is_hidden(entry: &DirEntry) -> bool {
     entry.file_name().as_encoded_bytes().starts_with(b".")
-}
-
-/// Has new folders open to the user only.
-pub fn keep_private(folder: &mut DirBuilder) {
-    folder.mode(0o700);
 }
 
 /// Asks fontconfig for a font with a character: the file, and which font in it.

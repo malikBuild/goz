@@ -5,7 +5,7 @@ use image::ImageFormat;
 use std::{
     cmp::Ordering,
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -107,7 +107,11 @@ impl<F: Fn(Found)> Walk<'_, F> {
             if !self.o.hidden && platform::is_hidden(&entry) {
                 continue;
             }
-            let path = dir.join(as_given(entry.file_name(), file));
+            let name = entry.file_name();
+            let path = match file.filter(|file| cfg!(windows) && is_named(file, &name)) {
+                Some(file) => file.clone(),
+                None => dir.join(name),
+            };
             // Links to folders are not followed, because they can form loops.
             if self.o.recursive && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 folders.push(path);
@@ -130,14 +134,10 @@ impl<F: Fn(Found)> Walk<'_, F> {
     }
 }
 
-/// Windows ignores case: a file named in another way is still the same one.
-fn as_given(name: OsString, file: Option<&PathBuf>) -> OsString {
+/// Whether a file has this name for Windows, which ignores case.
+fn is_named(file: &Path, name: &OsStr) -> bool {
     let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
-    let given = file.and_then(|file| file.file_name());
-    match given.filter(|given| cfg!(windows) && lower(given) == lower(&name)) {
-        Some(given) => given.into(),
-        None => name,
-    }
+    file.file_name().map(lower) == Some(lower(name))
 }
 
 /// A folder of the user, as an environment variable tells, or else in the home
@@ -235,7 +235,7 @@ fn take_number<'a>(s: &mut &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, slice::from_ref};
+    use std::{cell::RefCell, ffi::OsString, slice::from_ref};
 
     #[test]
     fn natural_order() {
@@ -391,7 +391,10 @@ mod tests {
         }
         let given = PathBuf::from(format!("{}/şub.png", dir.display()).replace('\\', "/"));
         let expected = ["a.png", "z.png", "şub.png"].map(|name| dir.join(name));
-        assert_eq!(found(&options(&[], &[given]), b""), expected);
+        let files = found(&options(&[], from_ref(&given)), b"");
+        assert_eq!(files, expected);
+        // Paths that differ in slashes are equal, but -o prints them as given.
+        assert_eq!(files[2].as_os_str(), given.as_os_str());
         let given = PathBuf::from(format!("{}/m.txt", dir.display()).replace('\\', "/"));
         let expected = ["a.png", "m.txt", "z.png", "Şub.PNG"].map(|name| dir.join(name));
         assert_eq!(found(&options(&[], &[given]), b""), expected);

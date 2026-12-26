@@ -19,7 +19,7 @@ use std::{
     process,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, UNIX_EPOCH},
 };
 
 /// The longest sides that thumbnails are kept at.
@@ -96,7 +96,9 @@ fn store(file: &Path, picture: &Picture, source: &[u8]) -> io::Result<()> {
 
     let dir = file.parent().unwrap_or(file);
     let mut folder = DirBuilder::new();
-    platform::keep_private(&mut folder);
+    // On Windows it lies in the folder of the user, which others cannot read.
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
     folder.recursive(true).create(dir)?;
     let written = File::create_new(&temporary)
         .and_then(|mut file| file.write_all(&bytes))
@@ -124,7 +126,10 @@ fn shrink(picture: Picture, side: u32) -> Picture {
 }
 
 pub fn clean_cache() -> Result<(), String> {
-    let dir = cache_dir().ok_or("no cache folder: HOME is not set")?;
+    let dir = cache_dir().ok_or_else(|| {
+        let variable = if cfg!(windows) { CACHE[0] } else { "HOME" };
+        format!("no cache folder: {variable} is not set")
+    })?;
     clean(&dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
@@ -206,14 +211,11 @@ impl Thumbs {
             return None;
         }
         let about = fs::metadata(&path).ok()?;
-        let time = match about
-            .modified()
-            .ok()?
-            .duration_since(SystemTime::UNIX_EPOCH)
-        {
-            Ok(after) => after.as_nanos() as i128,
-            Err(before) => -(before.duration().as_nanos() as i128),
-        };
+        let time = about.modified().ok()?.duration_since(UNIX_EPOCH);
+        let time = time.map_or_else(
+            |before| -(before.duration().as_nanos() as i128),
+            |after| after.as_nanos() as i128,
+        );
         let path = path.as_os_str().as_encoded_bytes();
         let source = [&about.len().to_le_bytes(), &time.to_le_bytes()[..], path].concat();
         Some((dir.join(file_name(path, side)), source))
