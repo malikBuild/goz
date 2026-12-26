@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Prints the licences of the crates linked into goz, each text once. Run it after
-# a build on the same system, which leaves the sources of the crates in place.
+# Prints the licences of the crates linked into goz for a target, such as
+# x86_64-pc-windows-gnu, each text once. Run it after a build for that target,
+# which leaves the sources of the crates in place.
 set -euo pipefail
 
-crates=$(cargo tree --locked -e normal,no-proc-macro --prefix none -f '{p} {l}' | sed 's/ (\*)$//' | sort -u)
+crates=$(cargo tree --locked --target "$1" -e normal,no-proc-macro --prefix none -f '{p} {l}' | sed 's/ (\*)$//' | sort -u)
 declare -A numbers=()
 list='' texts=''
 while read -r name version licence; do

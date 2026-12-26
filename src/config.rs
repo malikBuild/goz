@@ -3,6 +3,7 @@
 use crate::{
     args::{Options, Stop, geometry, seconds},
     grid,
+    platform::CONFIG,
     scan::home,
     thumbs::Thumbs,
     view::Fit,
@@ -12,7 +13,7 @@ use std::{fs, io::ErrorKind, path::PathBuf};
 /// The defaults, changed by the file given or else by the usual one.
 pub fn load(given: Option<PathBuf>) -> Result<Options, Stop> {
     let mut o = Options::usual();
-    let usual = || Some(home("XDG_CONFIG_HOME", ".config")?.join("goz/config.toml"));
+    let usual = || Some(home(CONFIG)?.join("goz/config.toml"));
     let Some(file) = given.clone().or_else(usual) else {
         return Ok(o);
     };

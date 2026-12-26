@@ -1,8 +1,9 @@
 # To release: set `version` in Cargo.toml (its only source), run `cargo check` to
 # update Cargo.lock, commit and push to main. When CI passes, it tags that commit.
 # For major versions (vN.0.0, N >= 1) it also starts this build. Build others by hand:
-#   gh workflow run release.yml -f tag=v0.6.1
-# Tags before v0.6.1 have no licence files, so this build fails for them.
+#   gh workflow run release.yml --ref v0.9.0 -f tag=v0.9.0
+# With --ref, a tag is built the way it was then: up to v0.8.1 for Linux only, and
+# before v0.6.1 not at all, for lack of licence files.
 # Versions are semantic: each milestone is 0.N.0, the finished first version 1.0.0.
 name: Release
 
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag, such as v0.6.1
+        description: Existing tag, such as v0.9.0
         required: true
 
 permissions: {}
@@ -22,11 +23,12 @@ concurrency: release-${{ inputs.tag || github.ref_name }} # never publish a tag 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
   TARGET: x86_64-unknown-linux-gnu
+  WINDOWS: x86_64-pc-windows-gnu
 
 jobs:
   release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -62,20 +64,49 @@ jobs:
           echo "$newest" "${libs//$'\n'/ }"
           other=$(grep -vE '^(libc|libm|libdl|libpthread|librt|ld-linux-x86-64)\.so\.[0-9]$' <<< "$libs" || true)
           [[ -z "$other" && "$(printf '%s\n' "$newest" GLIBC_2.17 | sort -V | tail -n 1)" == GLIBC_2.17 ]]
-      - name: Package
+      # One job builds both, so that a release has both or does not happen.
+      - name: Build for Windows
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          rustup target add "$WINDOWS"
+          cargo build --release --locked --target "$WINDOWS"
+      - name: Check that it needs only what Windows has
+        shell: bash # adds pipefail
+        run: |
+          libs=$(x86_64-w64-mingw32-objdump -p "target/$WINDOWS/release/goz.exe" | sed -n 's/.*DLL Name: //p')
+          echo "${libs//$'\n'/ }"
+          own='api-ms-win-.*|bcryptprimitives|dwmapi|gdi32|imm32|kernel32|msvcrt|ntdll|ole32|opengl32|shell32|user32|uxtheme'
+          [[ -n "$libs" ]] && ! grep -qviE "^($own)\.dll$" <<< "$libs"
+      - name: Package for Linux
         run: |
           name="goz-$TAG-x86_64-linux"
           mkdir "$name"
           cp "target/$TARGET/release/goz" README.md LICENSE assets/OFL.txt "$name"
           {
-            .github/third-party.sh
+            .github/third-party.sh "$TARGET"
             printf '\n======== LLVM libunwind, linked in by zig ========\n\n'
             cat "$RUNNER_TEMP"/zig/lib/python3*/site-packages/ziglang/lib/libunwind/LICENSE.TXT
           } > "$name/THIRD-PARTY.txt"
           cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$name/RUST-LIBRARY.html"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Package for Windows
+        run: |
+          name="goz-$TAG-x86_64-windows"
+          mkdir "$name"
+          cp "target/$WINDOWS/release/goz.exe" README.md LICENSE assets/OFL.txt "$name"
+          {
+            .github/third-party.sh "$WINDOWS"
+            printf '\n======== mingw-w64 and GCC runtime, linked in ========\n\n'
+            cat /usr/share/doc/mingw-w64-common/copyright /usr/share/doc/gcc-mingw-w64-base/copyright
+          } > "$name/THIRD-PARTY.txt"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$name/RUST-LIBRARY.html"
+          zip -r "$name.zip" "$name"
+          sha256sum "$name.zip" > "$name.zip.sha256"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" "goz-$TAG-x86_64-linux.tar.gz"{,.sha256} --verify-tag --generate-notes
+        run: >-
+          gh release create "$TAG" "goz-$TAG-x86_64-linux.tar.gz"{,.sha256}
+          "goz-$TAG-x86_64-windows.zip"{,.sha256} --verify-tag --generate-notes

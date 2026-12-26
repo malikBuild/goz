@@ -34,7 +34,7 @@ pub fn run(set: bool) -> Stop {
 }
 
 fn change(set: bool) -> Result<String, String> {
-    let folder = |variable, usual| home(variable, usual).ok_or("HOME is not set");
+    let folder = |variable, usual| home([variable, usual]).ok_or("HOME is not set");
     let entry = folder("XDG_DATA_HOME", ".local/share")?.join("applications/goz.desktop");
     let config = folder("XDG_CONFIG_HOME", ".config")?;
     let list = config.join("mimeapps.list");

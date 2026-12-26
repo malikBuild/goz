@@ -2,6 +2,7 @@
 
 use crate::{
     args::{Geometry, Offset, Options},
+    platform,
     render::Renderer,
 };
 use glow::HasContext;
@@ -19,7 +20,6 @@ use std::{error::Error, num::NonZeroU32};
 use winit::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event_loop::ActiveEventLoop,
-    platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11},
     raw_window_handle::HasWindowHandle,
     window::{Fullscreen, Window, WindowAttributes},
 };
@@ -68,12 +68,7 @@ impl Gfx {
             .with_visible(false)
             .with_fullscreen(o.fullscreen.then_some(Fullscreen::Borderless(None)));
         let attributes = place(attributes, event_loop, &o.geometry);
-        let attributes = match o.embed {
-            Some(id) => attributes.with_embed_parent_window(id),
-            None => attributes,
-        };
-        let attributes = WindowAttributesExtX11::with_name(attributes, "goz", &o.name);
-        let attributes = WindowAttributesExtWayland::with_name(attributes, &o.name, "goz");
+        let attributes = platform::window(attributes, o);
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attributes))
             .build(event_loop, ConfigTemplateBuilder::new(), |mut configs| {
@@ -102,6 +97,10 @@ impl Gfx {
             let gl = glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s));
             (surface, context, gl)
         };
+        // Windows without a driver has 1.1, whatever is asked for.
+        if gl.version().major < 3 {
+            return Err("OpenGL 3.3 or OpenGL ES 3.0 is required".into());
+        }
         // SAFETY: the context is current.
         let name = unsafe { gl.get_parameter_string(glow::RENDERER) }.to_lowercase();
         // Software cannot wait for the screen. On X11, Mesa 18 passes the wish on

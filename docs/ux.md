@@ -3,6 +3,7 @@
 Command, crate, app id: `goz`. Display name: göz, Turkish for "eye".
 Rule: an nsxiv user's keys, pipes and scripts work unless listed under **Differences**.
 Baseline: the nsxiv(1) man page, checked against nsxiv's source (commit a15c627).
+Windows: no scripts, `key-handler`, `--set-default`, `--unset-default` (exit 2 with a message) or `-e`. Other differences are marked **Windows** below.
 
 ## 1. Modes
 
@@ -110,6 +111,7 @@ Left click acts on release and only if the pointer moved under 4 px, so a drag n
 - `-i` or the file name `-` reads **paths** from stdin, not image data. `-o` prints marked paths in list order at exit, exactly as they were given.
 - `-0` uses NUL for all three: `-i` input, `-o` output, and the list sent to key-handler.
 - Only paths go to stdout. All messages go to stderr.
+- **Windows:** paths in pipes are UTF-8, and lines read may end in CR LF. Names that are not valid Unicode can be opened, but not passed through a pipe.
 - Exit codes: 0 normal, 1 nothing could be opened, 2 bad usage.
 
 Typical filter: `find . -name '*.jxl' -print0 | goz -0iot | xargs -0 ...`
@@ -127,6 +129,8 @@ Typical filter: `find . -name '*.jxl' -print0 | goz -0iot | xargs -0 ...`
 `--set-default` writes `$XDG_DATA_HOME/applications/goz.desktop` and puts goz first in `$XDG_CONFIG_HOME/mimeapps.list` for the types it can open; apps named there stay after it. `--unset-default` takes goz out again, which brings those back, and deletes `goz.desktop` if goz wrote it. The list is then as it was, unless goz was in it before. Both work without a display and must be the only argument, otherwise exit 2; exit 1, with nothing changed, if a file cannot be changed or the path of the program has `=` or `%`, which a desktop entry cannot start.
 
 **Which files are listed:** several files or stdin: exactly those. A directory: its images. One single file: the rest of its folder too, starting at that file. This last rule is off with `-i`, `-o`, `-n`, or `--siblings=no`; `--siblings` turns it on again. Paths from stdin appear as they arrive, before files named on the command line.
+
+**Windows:** files with the hidden attribute are hidden too, `*` is not expanded, and `;` separates the folders of `--cache-allow` and `--cache-deny`.
 
 **Recursive mode:** `Ctrl-r`, `-r`, or `recursive = true` in the settings, which `--recursive=no` overrides. goz does not write its settings, so `Ctrl-r` lasts until it quits.
 - **On:** all subfolders of the folders given or, after one file or after switching off, of the current image's folder. A folder's own images come first, then its subfolders in natural order, each the same way. Files appear while the scan goes on.
@@ -169,7 +173,7 @@ Look-up order: `$XDG_CONFIG_HOME/goz/exec/`, then `$XDG_CONFIG_HOME/nsxiv/exec/`
 The stock example key-handler needs only the clipboard edit, and only on Wayland.
 
 ## 9. Configuration
-`$XDG_CONFIG_HOME/goz/config.toml`. Optional: every setting has a default. Command-line flags win.
+`$XDG_CONFIG_HOME/goz/config.toml`, on **Windows** `%APPDATA%\goz\config.toml`. Optional: every setting has a default. Command-line flags win.
 
 | Section | Settings |
 |---|---|
@@ -180,7 +184,7 @@ The stock example key-handler needs only the clipboard edit, and only on Wayland
 | `[thumbnails]` | size, cache-allow, cache-deny |
 | `[keys.image]`, `[keys.thumbnail]`, `[mouse]` | binding = action name, or "none" to unbind |
 
-- Colours are `"#rrggbb"`, sizes `"800x600"`; thumbnails take the next larger of their cell sizes. `font` is a family name; characters it lacks come from other fonts. `[window] foreground` is the frame around the selection. The panels use the colours and font of the bar.
+- Colours are `"#rrggbb"`, sizes `"800x600"`; thumbnails take the next larger of their cell sizes. `font` is a family name, on **Windows** a file in its fonts folder; characters it lacks come from other fonts. `[window] foreground` is the frame around the selection. The panels use the colours and font of the bar.
 - **Keys** are the character itself (`"+"`, `K`) or an X keysym name (`Return`, `F5`, `KP_Add`), after `C-`, `M-` (Alt) and `S-` in this order, as in `"C-["`. A name that is not only letters, digits, `-` and `_` needs quotes. Digits are always the count, and `Escape` first closes panels.
 - **Mouse:** `left`, `middle`, `right`, `back`, `forward`, `wheel-up`, `wheel-down`, with the same prefixes. Only what differs from section 4 needs a line. A button set here acts when pressed, and `left` then no longer drags.
 - **Actions in both modes:** `first`, `last`, `switch-mode`, `left`, `down`, `up`, `right`, `screen-down`, `screen-up`, `zoom-in`, `zoom-out`, `mark`, `mark-range`, `invert-marks`, `clear-marks`, `next-marked`, `previous-marked`, `reload`, `remove`, `recursive`, `gamma-down`, `gamma-up`, `gamma-reset`, `brightness-down`, `brightness-up`, `contrast-down`, `contrast-up`, `fullscreen`, `bar`, `key-handler`, `help`, `quit`, `pick-and-quit`.

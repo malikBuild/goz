@@ -12,7 +12,7 @@ Scope: the viewer core and the nsxiv workflow (thumbnails, marks, pipes, scripts
 ## 2. Dependencies
 | Need | Choice | Reason |
 |---|---|---|
-| Window | `winit 0.30.13` | Wayland and X11 |
+| Window | `winit 0.30.13` | Wayland, X11 and Windows |
 | Text | `ab_glyph 0.2.33` | See below |
 | Drawing | `glow 0.17`, `glutin 0.32.3`, `glutin-winit 0.5` | See below |
 | Common formats | `image 0.25.10` | GIF, WebP, PNG/APNG, JPEG, TIFF, BMP, ICO, QOI and others. No EXR: it adds 7 crates |
@@ -56,7 +56,7 @@ config      settings file (bindings: actions, default keys, names of keys)
 overlay     what the panel says, and the count of frames (photo: Exif data)
 ```
 
-The worker queue is a `Mutex` and a `Condvar`, not a channel crate. `window` holds the OpenGL setup. The command line has its own small parser, because grouped short flags with values must work as in nsxiv.
+The worker queue is a `Mutex` and a `Condvar`, not a channel crate. `window` holds the OpenGL setup. What differs between systems is in `unix` and `windows`, which have the same names; `main` picks one as `platform`. The one for Windows also stands in for `script` and `desktop`. The command line has its own small parser, because grouped short flags with values must work as in nsxiv.
 
 `app` ties the parts together. Everything with rules worth testing (list, grid, queue, player, slideshow, view, arguments, text) knows nothing of windows or threads.
 
@@ -151,7 +151,7 @@ Freed pixels must also go back to the system. By default glibc raises the size f
 
 *Measured* with software rendering, where textures also use main memory. After 30 and after 200 images it was the same: 147 MB for 2 MP photos (757 before, with a 512 MB cache) and 510 MB for 24 MP ones (716 before). Those 510 MB are 275 for three images, about 120 for the texture and its mipmaps, and the rest for the program and driver. While moving quickly, decodes under way added up to 180 MB. The smallest thumbnails in a 1920x1080 window took 400 MB at first (570 before) and up to 500 while paging (1,240 before); in a 3840x2160 one, 1.2 GB. On a GPU the texture memory should move to the card; not yet tried.
 
-**File changes.** Every 500 ms the window's own timer compares the modification time, size and inode of the current file with those it had when read. That also finds replaced files, works on network drives and needs no crate, unlike `notify`. A change counts if the next look finds nothing new. The old image stays until the new one is ready, and also if that is incomplete or broken. Zoom and position are kept if the size is the same.
+**File changes.** Every 500 ms the window's own timer compares the modification time, size and inode (on Windows the creation time) of the current file with those it had when read. That also finds replaced files, works on network drives and needs no crate, unlike `notify`. A change counts if the next look finds nothing new. The old image stays until the new one is ready, and also if that is incomplete or broken. Zoom and position are kept if the size is the same.
 
 **Frames per second** counts what was drawn in the last second. It never causes drawing, except once when it becomes "idle". *Measured* over the GIF of section 4, the open panel costs less than 1% of a core.
 
@@ -167,7 +167,7 @@ Freed pixels must also go back to the system. By default glibc raises the size f
 Workers convert from the embedded ICC profile to sRGB with `moxcms`. Files without a profile are treated as sRGB. A broken profile is ignored. RGB and grayscale profiles are applied; CMYK images are converted by the decoder without their profile. HDR JPEG XL is tone mapped through the profile the decoder supplies: highlights are compressed, not clipped. Display profiles and HDR output are out of scope for this version, so colours on wide-gamut screens may look oversaturated.
 
 ## 10. Thumbnails
-- Location: `$XDG_CACHE_HOME/goz/`, with access for the user only. Entries are named by a hash (FNV-1a) of the resolved path, and the size.
+- Location: `$XDG_CACHE_HOME/goz/`, on Windows `%LOCALAPPDATA%\goz`, with access for the user only. Entries are named by a hash (FNV-1a) of the resolved path, and the size.
 - Each entry stores source path, size and modification time, and the size of the image, in the Exif chunk of the WebP file. A mismatch or a damaged entry means regenerate.
 - Store as lossless WebP on the longest side at 256, 512 or 1024 px, written to a temporary file and then renamed. Use the smallest size that covers the cell in physical pixels. Larger ones are made only for visible cells when needed; until ready, the smaller one is scaled up. Cells stop at 1024 px, and images are never enlarged for storage. Images no larger than the thumbnail are not stored, as they open just as fast.
 - A folder that cannot be written costs only speed; `--update-cache` reports it.

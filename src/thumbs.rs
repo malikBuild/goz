@@ -3,6 +3,7 @@
 use crate::{
     args::Options,
     decode::{Frame, Picture, decode, guard},
+    platform::{self, CACHE, SEPARATOR},
     runner::Runner,
     scan::home,
 };
@@ -12,15 +13,13 @@ use image::{
     imageops,
 };
 use std::{
-    ffi::OsStr,
     fs::{self, DirBuilder, File},
     io::{self, BufReader, ErrorKind, Write},
-    os::unix::{fs::DirBuilderExt, prelude::*},
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 /// The longest sides that thumbnails are kept at.
@@ -43,7 +42,7 @@ pub struct Thumbs {
 
 /// The folder of all cache files.
 pub fn cache_dir() -> Option<PathBuf> {
-    Some(home("XDG_CACHE_HOME", ".cache")?.join("goz"))
+    Some(home(CACHE)?.join("goz"))
 }
 
 /// The name for a path, the same in every version (FNV-1a).
@@ -96,7 +95,9 @@ fn store(file: &Path, picture: &Picture, source: &[u8]) -> io::Result<()> {
     encoded.map_err(io::Error::other)?;
 
     let dir = file.parent().unwrap_or(file);
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let mut folder = DirBuilder::new();
+    platform::keep_private(&mut folder);
+    folder.recursive(true).create(dir)?;
     let written = File::create_new(&temporary)
         .and_then(|mut file| file.write_all(&bytes))
         .and_then(|()| fs::rename(&temporary, file));
@@ -154,7 +155,7 @@ fn clean(dir: &Path) -> io::Result<()> {
             let path = &notes[PATH_AT..];
             let ours = |side| file.file_name() == *file_name(path, side);
             // Other errors do not tell whether it exists.
-            let error = fs::symlink_metadata(OsStr::from_bytes(path)).err();
+            let error = fs::symlink_metadata(platform::path(path.into())).err();
             let error = error.map(|e| e.kind());
             let gone = matches!(error, Some(ErrorKind::NotFound | ErrorKind::NotADirectory));
             if !gone || !SIDES.into_iter().any(ours) {
@@ -172,11 +173,11 @@ fn clean(dir: &Path) -> io::Result<()> {
 
 impl Thumbs {
     pub fn new(dir: Option<PathBuf>, o: &Options) -> Result<Self, String> {
-        let rules = o.cache_rules.split(|&b| b == b':');
+        let rules = o.cache_rules.split(|&b| b == SEPARATOR);
         let rules = rules.filter(|rule| !rule.is_empty()).map(|rule| {
             let path = rule.strip_prefix(b"*");
-            let given = Path::new(OsStr::from_bytes(path.unwrap_or(rule)));
-            let real = fs::canonicalize(given);
+            let given = platform::path(path.unwrap_or(rule).into());
+            let real = fs::canonicalize(&given);
             let real = real.map_err(|e| format!("cache rule {}: {e}", given.display()))?;
             Ok((real, path.is_some()))
         });
@@ -205,8 +206,15 @@ impl Thumbs {
             return None;
         }
         let about = fs::metadata(&path).ok()?;
-        let time = i128::from(about.mtime()) * 1_000_000_000 + i128::from(about.mtime_nsec());
-        let path = path.as_os_str().as_bytes();
+        let time = match about
+            .modified()
+            .ok()?
+            .duration_since(SystemTime::UNIX_EPOCH)
+        {
+            Ok(after) => after.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        };
+        let path = path.as_os_str().as_encoded_bytes();
         let source = [&about.len().to_le_bytes(), &time.to_le_bytes()[..], path].concat();
         Some((dir.join(file_name(path, side)), source))
     }
@@ -260,7 +268,9 @@ impl Thumbs {
 mod tests {
     use super::*;
     use image::Rgba;
-    use std::{env, os::unix::fs::symlink, time::SystemTime};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::{env, time::SystemTime};
 
     /// A folder with images, and a cache folder next to it that does not exist.
     fn folder(name: &str) -> (PathBuf, PathBuf) {
@@ -298,7 +308,8 @@ mod tests {
 
     fn set_time(path: &Path, seconds: u64) {
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-        File::open(path).unwrap().set_modified(time).unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
     }
 
     #[test]
@@ -310,7 +321,12 @@ mod tests {
     #[test]
     fn a_change_of_time_or_size_makes_a_new_one() {
         let (dir, cache) = folder("stale");
-        let (file, thumbs) = (dir.join("ı\n.png"), thumbs(&cache));
+        let name = if cfg!(windows) {
+            "ı ş.png"
+        } else {
+            "ı\n.png"
+        };
+        let (file, thumbs) = (dir.join(name), thumbs(&cache));
         save(&file, [200, 0, 0, 128]);
         set_time(&file, 1000);
         assert_eq!(color(&thumbs, &file, 256), [100, 0, 0, 128]);
@@ -374,7 +390,9 @@ mod tests {
         let (dir, cache) = folder("rules");
         fs::create_dir_all(dir.join("in/deep")).unwrap();
         fs::create_dir_all(dir.join("inner")).unwrap();
+        #[cfg(unix)]
         symlink(dir.join("in"), dir.join("link")).unwrap();
+        let link = if cfg!(windows) { "in/" } else { "link/" };
         let kept = |rules: String, deny| {
             let options = Options {
                 cache_rules: rules.into_bytes(),
@@ -384,12 +402,14 @@ mod tests {
             let thumbs = Thumbs::new(Some(cache.clone()), &options).unwrap();
             ["a", "in/a", "in/deep/a", "inner/a"].map(|file| thumbs.allows(&dir.join(file)))
         };
-        let root = dir.display();
+        let at = |name: &str| dir.join(name).display().to_string();
+        let both = [at(""), at("in/deep")].join(&char::from(SEPARATOR).to_string());
+        let root = dir.ancestors().last().unwrap().display();
         for (rules, expected) in [
-            (format!("{root}/in"), [false, true, false, false]),
-            (format!("*{root}/link/"), [false, true, true, false]),
-            (format!("{root}:{root}/in/deep"), [true, false, true, false]),
-            ("*/".into(), [true; 4]),
+            (at("in"), [false, true, false, false]),
+            (format!("*{}", at(link)), [false, true, true, false]),
+            (both, [true, false, true, false]),
+            (format!("*{root}"), [true; 4]),
         ] {
             assert_eq!(kept(rules.clone(), false), expected, "{rules}");
             assert_eq!(kept(rules, true), expected.map(|kept| !kept));
@@ -427,6 +447,7 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         let name = orphan.file_name().unwrap();
         fs::copy(&orphan, outside.join(name)).unwrap();
+        #[cfg(unix)]
         symlink(&outside, cache.join("folder")).unwrap();
         fs::create_dir(cache.join("sub")).unwrap();
         fs::copy(&orphan, cache.join("sub").join(name)).unwrap();
@@ -434,6 +455,7 @@ mod tests {
         fs::write(cache.join("0123456789abcdef-256.webp"), "mine").unwrap();
         save(&cache.join("photo.png"), [0; 4]);
         fs::rename(&orphan2, outside.join("target")).unwrap();
+        #[cfg(unix)]
         symlink(outside.join("target"), &orphan2).unwrap();
         for name in ["12-0.tmp", "12-1.tmp", "12-2.tmp", "mine-3.tmp", "12.tmp"] {
             fs::write(cache.join(name), "").unwrap();

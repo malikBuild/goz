@@ -4,6 +4,7 @@ use crate::{
     app::{App, Event, Status},
     bindings::x_name,
     list::lines,
+    platform::CONFIG,
     scan::home,
     watch::stamp,
 };
@@ -51,7 +52,7 @@ fn find(config: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn command(name: &str, null: bool) -> Option<Command> {
-    let mut command = Command::new(find(&home("XDG_CONFIG_HOME", ".config")?, name)?);
+    let mut command = Command::new(find(&home(CONFIG)?, name)?);
     let null = if null { "1" } else { "0" };
     command.envs([("NSXIV_USING_NULL", null), ("GOZ_USING_NULL", null)]);
     Some(command)

@@ -1,6 +1,6 @@
 # göz
 
-A small, keyboard-driven image viewer in Rust, for Wayland and X11. The command is `goz`; *göz* is Turkish for "eye".
+A small, keyboard-driven image viewer in Rust, for Wayland, X11 and Windows. The command is `goz`; *göz* is Turkish for "eye".
 
 <a href="https://0rwx.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/ai-x-dark.svg"><img src="docs/ai-x-light.svg" height="48" alt="0rwx AI X: made by AI"></picture></a>
 
@@ -43,6 +43,16 @@ find . -name '*.jpg' -print0 | goz -0io | xargs -0 -r cp -t picked/
 ```
 
 Thumbnails are kept in `~/.cache/goz` (or `$XDG_CACHE_HOME/goz`), readable only by you. `-p` keeps none, `--cache-deny` and `--cache-allow` choose by folder, `--update-cache` makes them in advance, and `-c` deletes those of missing files.
+
+## Windows
+
+For Windows 10 and 11 on x86_64: unpack `goz.exe` from the release; it needs nothing else but an OpenGL 3.3 driver. It is not signed, so Windows may warn at the first start. Everything here applies but the scripts, `key-handler`, `--set-default` and `-e`. To open images with goz, choose it in *Open with*.
+
+- Settings are in `%APPDATA%\goz\config.toml`, thumbnails in `%LOCALAPPDATA%\goz`. In the settings, write paths with `/`, as in `"C:/Users"`. Rules for `--cache-allow` and `--cache-deny` are separated by `;`.
+- `font` is a file in the fonts folder of Windows, such as `"arial.ttf"`, or just `"arial"`.
+- `cmd` and PowerShell pass on `*.jpg` as it is. Name a folder instead, or in PowerShell use `goz (Get-ChildItem *.jpg).FullName`.
+- `-i` and `-o` use UTF-8. For `cmd`, run `chcp 65001` first. For PowerShell, set `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new()`.
+- A terminal does not wait for goz unless its output goes to a pipe, so messages can follow the next prompt; `start /wait goz ...` waits in `cmd`. Ctrl-C in that terminal, or closing it, ends goz.
 
 ## Keys
 
@@ -139,13 +149,15 @@ That is 114 crates in total on Linux, including build tools. See the full tree w
 
 ## Versions
 
-Each milestone is `0.N.0`; the finished first version will be `1.0.0`. When CI passes on `main`, it tags a new version from `Cargo.toml`. Major versions also get a Linux x86_64 release. Build any other tag, from v0.6.1 on, with `gh workflow run release.yml -f tag=v0.6.1`.
+Each milestone is `0.N.0`; the finished first version will be `1.0.0`. When CI passes on `main`, it tags a new version from `Cargo.toml`. Major versions also get a release for Linux and Windows, x86_64. Build any other tag with `gh workflow run release.yml --ref v0.9.0 -f tag=v0.9.0`; those from v0.6.1 to v0.8.1 are for Linux only.
 
-The download needs glibc 2.17 (2012) or newer, and the system's X11 or Wayland and OpenGL libraries, from about 2017 or newer. It is not fully static, because a static program cannot load those libraries, and the OpenGL driver must match your system. To build it, with [zig](https://ziglang.org) and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) installed:
+The download for Linux needs glibc 2.17 (2012) or newer, and the system's X11 or Wayland and OpenGL libraries, from about 2017 or newer. It is not fully static, because a static program cannot load those libraries, and the OpenGL driver must match your system. To build it, with [zig](https://ziglang.org) and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) installed:
 
 ```bash
 cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17
 ```
+
+The one for Windows is built on Linux with mingw-w64: `cargo build --release --target x86_64-pc-windows-gnu`.
 
 ## Design
 
